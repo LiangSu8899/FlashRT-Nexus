@@ -91,6 +91,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--drafter", required=True)
+    ap.add_argument("--draft-vocab", default=None, help="token ids (.pt / .npy) the drafter proposes from")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=19692)
     ap.add_argument("--served-name", default="rua")
@@ -99,7 +100,8 @@ def main():
     a = ap.parse_args()
     import uvicorn
     from fast_rua_agent.agent import FastRuaAgent
-    engine = FastRuaAgent(a.model, a.drafter, max_seq=a.max_seq, prefill_chunk=a.prefill_chunk)
+    engine = FastRuaAgent(a.model, a.drafter, max_seq=a.max_seq, prefill_chunk=a.prefill_chunk,
+                          draft_vocab=a.draft_vocab)
     uvicorn.run(build_app(engine, a.served_name), host=a.host, port=a.port, log_level="warning")
 
 
