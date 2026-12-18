@@ -27,6 +27,19 @@ import numpy as np
 import torch
 
 
+def _nonblocking_stream(dev: torch.device) -> torch.cuda.Stream:
+    """A CUDA stream created with CU_STREAM_NON_BLOCKING (no implicit ordering with the legacy default stream).
+    torch's pooled streams are blocking."""
+    import ctypes
+    with torch.cuda.device(dev):
+        torch.cuda.current_stream().synchronize()   # the primary context is current on this thread
+        cu = ctypes.CDLL("libcuda.so.1")
+        h = ctypes.c_void_p()
+        if cu.cuStreamCreate(ctypes.byref(h), ctypes.c_uint(1)) != 0:
+            return torch.cuda.Stream(device=dev)
+        return torch.cuda.ExternalStream(h.value, device=dev)
+
+
 class AgentModelPort(Protocol):
     """What the session needs from a model with a resident sequence."""
 
@@ -81,7 +94,9 @@ class CapsuleStore:
         # the pinned host pool is allocated up front: a lazy pinned allocation stalls the request that needs it
         self.host = [torch.empty(self.nwords, dtype=torch.int64, pin_memory=True) for _ in range(host_slots)]
         self.free = list(range(host_slots))
-        self.side = torch.cuda.Stream(device=dev)
+        # the host copies run on a non-blocking stream: work on the legacy default stream (the model's, unless the
+        # caller picks another) would otherwise wait for every ~10 ms state transfer before it starts
+        self.side = _nonblocking_stream(dev)
         self._next = 0
 
     def _flat(self):
