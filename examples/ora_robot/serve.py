@@ -56,6 +56,7 @@ def main():
     ap.add_argument("--startup-warmup-turns", type=int, default=3)
     ap.add_argument("--startup-warmup-prompt", default=None)
     ap.add_argument("--no-graphs", action="store_true")
+    ap.add_argument("--no-speculate", action="store_true", help="no speculative turn for the re-sent frame")
     a = ap.parse_args()
     cams = a.camera or [f"{k}=450x600" for k in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")]
     keys, shapes = [], []
@@ -72,7 +73,7 @@ def main():
     robot = get_robot_config(a.embodiment_id)
     norm_stats = NormStatsRegistry.from_json(str(a.policy / "norm_stats.json")).get(a.embodiment_id)
     cfg = json.loads((a.policy / "ora_config.json").read_text())
-    backend = OraFlashRtBackend(model)
+    backend = OraFlashRtBackend(model, speculate=not a.no_speculate)
 
     def image_tokens(shape):
         h, w = smart_resize(shape[0], shape[1], model.L.patch * model.L.merge)
