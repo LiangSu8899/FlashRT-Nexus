@@ -42,7 +42,9 @@ run_rua --check --run "$ROOT/check-01"
 run_rua --run "$ROOT/one-01" --task libero_object_t0 --seed 17
 ```
 
-The first command builds the CPU scheduler and checks the Python imports and worker without starting the 27B model. The second runs **one** dynamic episode, including a 55 mm target shift at tick 13. No demonstration trajectory is replayed. Keep ports 23483 and 23484 free or pass `--port` to change the pair. Use a short, new run path for each invocation. Cold CUDA compilation may take several minutes. An optional `--flashinfer-cache` copies a trusted, matching FlashInfer cache into the private run directory. Do not use an untrusted cache.
+The first command builds the CPU scheduler and checks the Python imports and worker without starting the 27B model. The second runs **one** dynamic episode, including a 55 mm target shift at tick 13. No demonstration trajectory is replayed. Keep ports 23483 and 23484 free or pass `--port` to change the pair. Use a short, new run path for each invocation.
+
+Cold CUDA compilation may take several minutes. To reuse FlashInfer kernels, append `--flashinfer-workspace "$ROOT/jit-5090"` to the second command from the first run onward. Keep the same absolute workspace path and software stack across runs. Only the engine receives this setting. Choose a new private workspace when the stack changes. By default each run builds privately under its own `home`. The alternative `--flashinfer-cache` copies a trusted cache into the run directory and may trigger a full rebuild because build files contain absolute paths. Use only trusted, user-owned build artifacts.
 
 The controller prints the result and closes both services. Success comes from LIBERO. A failed task is a valid outcome. Infrastructure errors stop the command. The simulator uses the original harness worker for generated code, with additional checks before overlapping a partial tool call. Never expose these loopback endpoints to other hosts.
 

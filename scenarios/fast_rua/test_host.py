@@ -12,6 +12,32 @@ from rua_control import admission
 
 
 class HostTests(TestCase):
+    def test_default_is_one_attempt_with_private_caches(self):
+        with tempfile.TemporaryDirectory() as d:
+            argv = ["run.py", "--run", str(Path(d) / "out")]
+            for flag in (
+                "flashrt",
+                "harness",
+                "libero",
+                "libero-pro",
+                "sam3",
+                "sam-checkpoint",
+                "model",
+                "draft",
+                "engine-python",
+            ):
+                argv.extend(["--" + flag, d])
+            with patch("sys.argv", argv):
+                args = run.options()
+                self.assertEqual(args.jobs, [("libero_object_t0", 17, 13)])
+                self.assertEqual(args.repeat, 1)
+                self.assertIsNone(args.flashinfer_workspace)
+                self.assertIsNone(args.flashinfer_cache)
+            workspace = Path(d).absolute() / "jit"
+            with patch("sys.argv", argv + ["--flashinfer-workspace", str(workspace)]):
+                self.assertEqual(run.options().flashinfer_workspace, workspace)
+            self.assertFalse(workspace.exists())
+
     def test_unique_starts(self):
         jobs = list(run.starts())
         self.assertEqual(len(set(jobs)), 36)

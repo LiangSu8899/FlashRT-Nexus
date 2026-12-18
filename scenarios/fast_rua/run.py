@@ -47,7 +47,15 @@ def options():
         "run",
     ):
         p.add_argument("--" + name, type=Path, required=True)
-    p.add_argument("--flashinfer-cache", type=Path, help="copy a trusted matching FlashInfer cache")
+    cache = p.add_mutually_exclusive_group()
+    cache.add_argument(
+        "--flashinfer-cache", type=Path, help="copy a trusted matching FlashInfer cache"
+    )
+    cache.add_argument(
+        "--flashinfer-workspace",
+        type=Path,
+        help="reuse a private FlashInfer build directory",
+    )
     p.add_argument("--port", type=int, default=23483)
     p.add_argument("--task", default="libero_object_t0")
     p.add_argument("--seed", type=int, default=17)
@@ -64,7 +72,7 @@ def options():
         if isinstance(value, Path):
             # Keep the venv entry point even when it is a symlink.
             v = value.expanduser().absolute()
-            if name != "run" and not v.exists():
+            if name not in ("run", "flashinfer_workspace") and not v.exists():
                 p.error(f"{name} not found: {v}")
             setattr(a, name, v)
     return a
@@ -309,8 +317,16 @@ def main():
         "--slack-mb",
         "128",
     ]
+    engine_env = env.copy()
+    if a.flashinfer_workspace:
+        workspace = a.flashinfer_workspace
+        workspace.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = workspace.stat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("Use a private FlashInfer workspace owned by the current user")
+        engine_env["FLASHINFER_WORKSPACE_BASE"] = str(workspace)
     with (
-        service(a.run, env, a.port, "engine", engine),
+        service(a.run, engine_env, a.port, "engine", engine),
         service(a.run, env, a.port + 1, "vision", sam),
     ):
         request(a.port, "/rua/open", "POST")
