@@ -50,6 +50,7 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=23171)
     ap.add_argument("--max-context-tokens", type=int, default=16384)
+    ap.add_argument("--max-image-tokens", type=int, default=4096, help="episodes may declare cameras within this")
     ap.add_argument("--action-temperature", type=float, default=0.05)
     ap.add_argument("--action-top-k", type=int, default=25)
     ap.add_argument("--startup-warmup-turns", type=int, default=3)
@@ -91,7 +92,7 @@ def main():
             action_space_id=a.embodiment_id, action_horizon=int(cfg.get("emitted_action_horizon", 5)),
             action_dim=robot.action.dim, replan_stride=int(cfg["trained_replan_stride"]),
             action_start_offset_steps=int(cfg["trained_action_start_offset_steps"]),
-            max_context_tokens=a.max_context_tokens, host=a.host, port=a.port),
+            max_context_tokens=a.max_context_tokens, host=a.host, port=a.port, max_image_tokens=a.max_image_tokens),
         image_tokens=image_tokens, warm_cameras=warm)
 
     async def serve():
