@@ -55,5 +55,20 @@ class FastRuaAgent:
             self._frozen = True
         return out
 
+    def warm(self):
+        """One small request (text + a 512 x 512 picture) before serving: captures the decode and vision graphs,
+        creates the long-row GEMM plans of its shapes and freezes the GC; the session starts over afterwards."""
+        import base64
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (512, 512), (90, 120, 150)).save(buf, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+        msgs = [{"role": "system", "content": "You are a robot assistant."},
+                {"role": "user", "content": [{"type": "text", "text": "What do you see?"},
+                                             {"type": "image_url", "image_url": {"url": url}}]}]
+        self.generate(msgs, None, max_tokens=8)
+        self.session.reset()
+
     def stats(self) -> dict:
         return asdict(self.session.stats)
