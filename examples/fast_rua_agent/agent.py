@@ -19,10 +19,11 @@ from flashrt_nexus.agent_session import PrefixSession
 
 class FastRuaAgent:
     def __init__(self, ckpt_dir: str, drafter_dir: str, max_seq: int = 16384, prefill_chunk: int = 1024,
-                 host_slots: int = 24):
+                 host_slots: int = 24, draft_vocab=None, drafter_fp4: bool = False):
         from flash_rt.frontends.torch.fast_rua_rtx import FastRuaTorchFrontendRtx, Timing
         self._Timing = Timing
-        self.fe = FastRuaTorchFrontendRtx(ckpt_dir, drafter_dir, max_seq=max_seq, prefill_chunk=prefill_chunk)
+        self.fe = FastRuaTorchFrontendRtx(ckpt_dir, drafter_dir, max_seq=max_seq, prefill_chunk=prefill_chunk,
+                                          draft_vocab=draft_vocab, drafter_fp4=drafter_fp4)
         self.session = PrefixSession(self.fe, host_slots=host_slots)
 
     @torch.no_grad()
