@@ -66,29 +66,32 @@ class SessionStats:
 class CapsuleStore:
     """Two-tier store of state-region copies: GPU staging -> pinned host slots (pool sized at construction)."""
 
-    def __init__(self, regions: Sequence[tuple[str, torch.Tensor]], host_slots: int = 24, staging: int = 2):
+    def __init__(self, regions: Sequence[tuple[str, torch.Tensor]], host_slots: int = 24, staging: int = 3):
         self.regions = list(regions)
-        self.nbytes = sum(t.numel() * t.element_size() for _, t in self.regions)
+        for name, t in self.regions:
+            if (t.numel() * t.element_size()) % 8 or not t.is_contiguous():
+                raise ValueError(f"capsule region {name}: contiguous and a multiple of 8 bytes")
+        self.nwords = sum(t.numel() * t.element_size() // 8 for _, t in self.regions)
+        self.nbytes = self.nwords * 8
         dev = self.regions[0][1].device
-        self.staging = [torch.empty(self.nbytes, dtype=torch.uint8, device=dev) for _ in range(staging)]
+        self.staging = [torch.empty(self.nwords, dtype=torch.int64, device=dev) for _ in range(staging)]
         self.staging_free = [torch.cuda.Event() for _ in range(staging)]
         for e in self.staging_free:
             e.record()
-        self.host = [None] * host_slots      # allocated lazily (pinned)
+        # the pinned host pool is allocated up front: a lazy pinned allocation stalls the request that needs it
+        self.host = [torch.empty(self.nwords, dtype=torch.int64, pin_memory=True) for _ in range(host_slots)]
         self.free = list(range(host_slots))
         self.side = torch.cuda.Stream(device=dev)
         self._next = 0
 
     def _flat(self):
-        return [t.view(-1).view(torch.uint8) for _, t in self.regions]
+        return [t.view(-1).view(torch.int64) for _, t in self.regions]
 
     def capture(self) -> tuple[int, torch.cuda.Event] | None:
         """Freeze the regions (stream-ordered on the current stream); returns (slot, ready event)."""
         if not self.free:
             return None
         slot = self.free.pop(0)
-        if self.host[slot] is None:
-            self.host[slot] = torch.empty(self.nbytes, dtype=torch.uint8, pin_memory=True)
         k = self._next
         self._next = (self._next + 1) % len(self.staging)
         cur = torch.cuda.current_stream()
