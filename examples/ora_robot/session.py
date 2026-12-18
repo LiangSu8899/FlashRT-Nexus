@@ -208,6 +208,9 @@ class OraFlashRtSession:
         r = m.think_spec(on_tokens=on_tokens, timing=tm) if m.drafter is not None else m.think(on_tokens=on_tokens,
                                                                                                 timing=tm)
         self.physical += len(r.tokens)
+        print(f"TEXT_TURN tokens={len(r.tokens)} cycles={tm.get('cycles', 0)} text_ms={tm.get('text_ms', 0):.1f} "
+              f"vision_ms={tm['vision_ms']:.1f} prefill_ms={tm['prefill_ms']:.1f} "
+              f"turn_ms={(time.perf_counter() - t0) * 1e3:.1f} resident={m.preserved_len}", flush=True)
         if r.route == "done":
             emit(BackendTaskDoneEvent(L.done))
         else:
