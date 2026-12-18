@@ -1,0 +1,50 @@
+"""Fast-RUA agent on FlashRT native RTX + a Nexus resident-prefix session.
+
+FlashRT computes (FastRuaTorchFrontendRtx: rendering, prefill, speculative decode); Nexus decides which state to
+keep (PrefixSession: admission by longest matching capsule, capsules at message boundaries, the system prompt's
+capsule kept across episodes). One request:
+
+    prepare -> admit (append | restore capsule | fresh) -> prefill (capsules at user-message starts and at the
+    prompt end) -> decode -> commit the resident keys -> reply
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import asdict
+
+import torch
+
+from flashrt_nexus.agent_session import PrefixSession
+
+
+class FastRuaAgent:
+    def __init__(self, ckpt_dir: str, drafter_dir: str, max_seq: int = 16384, prefill_chunk: int = 1024,
+                 host_slots: int = 24):
+        from flash_rt.frontends.torch.fast_rua_rtx import FastRuaTorchFrontendRtx, Timing
+        self._Timing = Timing
+        self.fe = FastRuaTorchFrontendRtx(ckpt_dir, drafter_dir, max_seq=max_seq, prefill_chunk=prefill_chunk)
+        self.session = PrefixSession(self.fe, host_slots=host_slots)
+
+    @torch.no_grad()
+    def generate(self, messages: list, tools: list | None = None, max_tokens: int = 512, use_graph: bool = True):
+        fe, ses = self.fe, self.session
+        tm = self._Timing()
+        t0 = time.perf_counter()
+        prep = fe.prepare(messages, tools)
+        tm.render_ms = (time.perf_counter() - t0) * 1e3
+        adm = ses.admit(prep.keys)
+        tm.reused_tokens = adm.start
+        cuts = ses.cuts(adm.start, prep.boundaries, prep.ids.numel())
+
+        def at_cut(row):
+            ses.capture(prep.keys, row, fe.pos_at(prep, row), pinned=(row == prep.system_end))
+        first = fe.prefill(prep, adm.start, cuts=cuts, at_cut=at_cut, tm=tm)
+        toks = fe.decode(first, max_tokens, use_graph=use_graph, tm=tm)
+        ses.committed(fe.committed_keys(prep))
+        out = fe.respond(prep, adm.start, toks, tools)
+        out["timing"] = tm
+        out["admission"] = adm.how
+        return out
+
+    def stats(self) -> dict:
+        return asdict(self.session.stats)
