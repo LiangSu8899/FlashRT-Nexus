@@ -81,60 +81,76 @@ def _build_pi05(model_cfg: dict[str, Any],
     frontend = model._pipe
     pipeline = frontend.pipeline
 
-    mr = pipeline.export_model_runtime(
-        identity={"serve": "nexus", "checkpoint": Path(checkpoint).name},
-        stage_plan=stage_plan,
-        io="native",
-    )
-    runtime_ptr: ctypes.c_void_p | int = mr.ptr
-    runtime_view: FrtModelRuntimeV1 | None = None
-    release = mr.release
     native_verbs = optional_str(producer_cfg, "native_verbs",
                                 os.environ.get("PI05_LIB", ""))
+    if not native_verbs:
+        raise ManifestError("native I/O requires producer.native_verbs or PI05_LIB")
+    mr = export_native_runtime(
+        pipeline, frontend, native_verbs, num_views, LIBERO_ACTION_DIM,
+        stage_plan, precision,
+        {"serve": "nexus", "checkpoint": Path(checkpoint).name},
+    )
+    runtime_ptr = _as_void_p(mr.ptr)
+    runtime_view = ctypes.cast(runtime_ptr, ctypes.POINTER(FrtModelRuntimeV1)).contents
     dtype_id = dtype_to_pi05(_port_dtype(mr, "noise"))
-    if native_verbs:
-        lib = ctypes.CDLL(native_verbs)
-        bind_pi05(lib)
-        mean, stddev = _action_affine(_norm_stats(pipeline, frontend))
-        cfg = Pi05RuntimeConfig()
-        cfg.struct_size = ctypes.sizeof(cfg)
-        cfg.num_views = num_views
-        cfg.chunk = int(getattr(pipeline, "chunk_size"))
-        cfg.model_action_dim = 32
-        cfg.robot_action_dim = int(LIBERO_ACTION_DIM)
-        cfg.action_mean = mean.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        cfg.n_action_mean = mean.size
-        cfg.action_stddev = stddev.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        cfg.n_action_stddev = stddev.size
-        cfg.image_buffer_name = b"observation_images_normalized"
-        cfg.action_buffer_name = b"diffusion_noise"
-        cfg.image_dtype = dtype_id
-        cfg.action_dtype = dtype_id
-        out = ctypes.c_void_p()
-        rc = lib.frt_pi05_model_runtime_create_over(
-            ctypes.c_void_p(mr.ptr), ctypes.byref(cfg), ctypes.byref(out))
-        if rc != CAP_OK:
-            raise RuntimeError(f"frt_pi05_model_runtime_create_over rc={rc}")
-        runtime_ptr = out
-        runtime_view = ctypes.cast(out, ctypes.POINTER(FrtModelRuntimeV1)).contents
-
-        def release() -> None:
-            runtime_view.release(runtime_view.owner)
-            mr.release()
-
     return ProducerHandle(
         model=model,
         frontend=frontend,
         pipeline=pipeline,
         model_runtime=mr,
-        runtime_ptr=_as_void_p(runtime_ptr),
+        runtime_ptr=runtime_ptr,
         runtime_view=runtime_view,
-        release=release,
+        release=mr.release,
         action_shape=_action_shape(mr),
         num_views=num_views,
         prompt=prompt,
         noise_dtype=dtype_id,
     )
+
+
+def export_native_runtime(pipeline: Any, frontend: Any, native_verbs: str,
+                          num_views: int, action_dim: int, stage_plan: str,
+                          precision: str, identity: dict[str, str]) -> Any:
+    """Install native verbs while the temporary STAGED declaration is valid."""
+    fallback = "f16" if precision == "fp16" else "bf16"
+    dtype_id = dtype_to_pi05(getattr(pipeline, "tensor_dtype", None) or fallback)
+    lib = ctypes.CDLL(native_verbs)
+    bind_pi05(lib)
+    mean, stddev = _action_affine(_norm_stats(pipeline, frontend))
+    cfg = Pi05RuntimeConfig()
+    cfg.struct_size = ctypes.sizeof(cfg)
+    cfg.num_views = num_views
+    cfg.chunk = int(getattr(pipeline, "chunk_size"))
+    cfg.model_action_dim = 32
+    cfg.robot_action_dim = action_dim
+    cfg.action_mean = mean.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    cfg.n_action_mean = mean.size
+    cfg.action_stddev = stddev.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    cfg.n_action_stddev = stddev.size
+    cfg.image_buffer_name = b"observation_images_normalized"
+    cfg.action_buffer_name = b"diffusion_noise"
+    cfg.image_dtype = dtype_id
+    cfg.action_dtype = dtype_id
+
+    def overlay(declaration: int) -> int:
+        out = ctypes.c_void_p()
+        rc = lib.frt_pi05_model_runtime_create_over(
+            ctypes.c_void_p(declaration), ctypes.byref(cfg), ctypes.byref(out))
+        if rc != CAP_OK or not out.value:
+            raise RuntimeError(f"frt_pi05_model_runtime_create_over rc={rc}")
+        return out.value
+
+    mr = pipeline.export_model_runtime(
+        identity=identity, stage_plan=stage_plan, io="native",
+        robot_action_dim=int(action_dim), native_overlay=overlay,
+    )
+    try:
+        if dtype_to_pi05(_port_dtype(mr, "noise")) != dtype_id:
+            raise RuntimeError("Pi05 overlay dtype disagrees with the noise port")
+    except Exception:
+        mr.release()
+        raise
+    return mr
 
 
 def _add_flashrt_paths(root: Path) -> None:

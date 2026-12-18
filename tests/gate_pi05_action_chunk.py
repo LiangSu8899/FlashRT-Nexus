@@ -54,6 +54,8 @@ if FLASHRT_BUILD_DIR:
             sys.path.remove(p)
         sys.path.insert(0, p)
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from serve.producer_plugins.pi05 import export_native_runtime  # noqa: E402
 import flash_rt  # noqa: E402
 from flash_rt.core.utils.actions import LIBERO_ACTION_DIM  # noqa: E402
 from flash_rt.subgraphs.pi05.context_action import enable as enable_context_action  # noqa: E402
@@ -82,54 +84,6 @@ class FrtImageView(ctypes.Structure):
     ]
 
 
-class Pi05RuntimeConfig(ctypes.Structure):
-    _fields_ = [
-        ("struct_size", ctypes.c_uint32),
-        ("num_views", ctypes.c_int),
-        ("chunk", ctypes.c_int),
-        ("model_action_dim", ctypes.c_int),
-        ("robot_action_dim", ctypes.c_int),
-        ("action_mean", ctypes.POINTER(ctypes.c_float)),
-        ("n_action_mean", ctypes.c_uint64),
-        ("action_stddev", ctypes.POINTER(ctypes.c_float)),
-        ("n_action_stddev", ctypes.c_uint64),
-        ("graph_name", ctypes.c_char_p),
-        ("image_buffer_name", ctypes.c_char_p),
-        ("action_buffer_name", ctypes.c_char_p),
-        ("image_dtype", ctypes.c_int),
-        ("action_dtype", ctypes.c_int),
-    ]
-
-
-RetainReleaseFn = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
-
-
-class FrtModelRuntimeV1(ctypes.Structure):
-    _fields_ = [
-        ("abi_version", ctypes.c_uint32),
-        ("struct_size", ctypes.c_uint32),
-        ("exp", ctypes.c_void_p),
-        ("ports", ctypes.c_void_p),
-        ("n_ports", ctypes.c_uint64),
-        ("stages", ctypes.c_void_p),
-        ("n_stages", ctypes.c_uint64),
-        ("self", ctypes.c_void_p),
-        ("verbs", ctypes.c_byte * 48),
-        ("owner", ctypes.c_void_p),
-        ("retain", RetainReleaseFn),
-        ("release", RetainReleaseFn),
-    ]
-
-
-def bind_pi05(lib):
-    lib.frt_pi05_model_runtime_create_over.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(Pi05RuntimeConfig),
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    lib.frt_pi05_model_runtime_create_over.restype = ctypes.c_int
-
-
 def make_images(num_views: int, seed: int) -> list[np.ndarray]:
     rng = np.random.default_rng(seed)
     return [
@@ -152,14 +106,6 @@ def make_views(images: list[np.ndarray]) -> ctypes.Array:
     return views
 
 
-def action_affine(norm_stats) -> tuple[np.ndarray, np.ndarray]:
-    q01 = np.asarray(norm_stats["actions"]["q01"], dtype=np.float32)
-    q99 = np.asarray(norm_stats["actions"]["q99"], dtype=np.float32)
-    scale = (q99 - q01 + 1e-6) / 2.0
-    mean = q01 + scale
-    return np.ascontiguousarray(mean), np.ascontiguousarray(scale)
-
-
 def dtype_from_model_runtime(mr) -> int:
     dtype = None
     for port in mr.ports():
@@ -177,15 +123,6 @@ def dtype_from_model_runtime(mr) -> int:
     if dtype == FRT_RT_DTYPE_F32 or text in ("f32", "float32", "fp32"):
         return FRT_PI05_DTYPE_FLOAT32
     raise RuntimeError(f"unsupported Pi05 runtime dtype: {dtype!r}")
-
-
-def model_norm_stats(pl, pipe):
-    stats = getattr(pl, "norm_stats", None)
-    if stats is None:
-        stats = getattr(pipe, "norm_stats", None)
-    if stats is None:
-        raise RuntimeError("producer does not expose Pi05 action norm_stats")
-    return stats
 
 
 def make_noise_bytes(nbytes: int, dtype_id: int, seed: int) -> bytes:
@@ -216,8 +153,6 @@ def main() -> None:
     bind_core(nx)
     prefix = COMPAT_PREFIX if args.compat_abi else DEFAULT_PREFIX
     ac = ActionChunkAbi(nx, prefix)
-    pi05 = ctypes.CDLL(PI05_LIB)
-    bind_pi05(pi05)
 
     images = make_images(args.num_views, args.seed)
     views = make_views(images)
@@ -230,44 +165,21 @@ def main() -> None:
     pipe = model._pipe
     pl = pipe.pipeline
 
-    mr = pl.export_model_runtime(
-        identity={"gate": "nexus_pi05_action_chunk", "plan": "context_action"},
-        stage_plan="context_action",
-        io="native",
+    mr = export_native_runtime(
+        pl, pipe, PI05_LIB, args.num_views, LIBERO_ACTION_DIM, "context_action",
+        "fp8" if args.fp8 else "fp16",
+        {"gate": "nexus_pi05_action_chunk", "plan": "context_action"},
     )
     if len(mr.stages()) != 2:
         raise RuntimeError(f"expected 2 stages, got {mr.stages()}")
 
     dtype_id = dtype_from_model_runtime(mr)
-    mean, stddev = action_affine(model_norm_stats(pl, pipe))
-    cfg = Pi05RuntimeConfig()
-    cfg.struct_size = ctypes.sizeof(cfg)
-    cfg.num_views = args.num_views
-    cfg.chunk = int(pl.chunk_size)
-    cfg.model_action_dim = 32
-    cfg.robot_action_dim = LIBERO_ACTION_DIM
-    cfg.action_mean = mean.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-    cfg.n_action_mean = mean.size
-    cfg.action_stddev = stddev.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-    cfg.n_action_stddev = stddev.size
-    cfg.image_buffer_name = b"observation_images_normalized"
-    cfg.action_buffer_name = b"diffusion_noise"
-    cfg.image_dtype = dtype_id
-    cfg.action_dtype = dtype_id
-
-    over_ptr = ctypes.c_void_p()
-    rc = pi05.frt_pi05_model_runtime_create_over(
-        ctypes.c_void_p(mr.ptr), ctypes.byref(cfg), ctypes.byref(over_ptr))
-    if rc != 0:
-        raise RuntimeError(f"frt_pi05_model_runtime_create_over rc={rc}")
-    over = ctypes.cast(over_ptr, ctypes.POINTER(FrtModelRuntimeV1)).contents
-
     cm = ctypes.c_void_p()
     ctx = ctypes.c_void_p()
     dag = ctypes.c_void_p()
     mode = ctypes.c_void_p()
     try:
-        if nx.flashrt_adopt_model_runtime(over_ptr, ctypes.byref(cm)) != CAP_OK:
+        if nx.flashrt_adopt_model_runtime(ctypes.c_void_p(mr.ptr), ctypes.byref(cm)) != CAP_OK:
             raise RuntimeError("flashrt_adopt_model_runtime failed")
         ctx = ctypes.c_void_p(nx.cap_ctx_create(nx.cap_model_backend(cm)))
         if not ctx:
@@ -424,7 +336,6 @@ def main() -> None:
             nx.cap_ctx_destroy(ctx)
         if cm:
             nx.flashrt_model_close(cm)
-        over.release(over.owner)
         mr.release()
 
 
