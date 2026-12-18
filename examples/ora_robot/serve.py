@@ -33,6 +33,47 @@ from .session import OraFlashRtBackend  # noqa: E402
 EMBODIMENT = "xdof_bimanual_chunk_rel_eef_rot6d_measured_anchor"
 
 
+class _ParallelJpegServer(StreamingInferenceServer):
+    """The official server with the cameras' JPEGs decoded concurrently (PIL releases the GIL while decoding): the
+    official parsing runs unchanged and finds each image already decoded by the same function, byte for byte."""
+
+    def __init__(self, *args, **kwargs):
+        from concurrent.futures import ThreadPoolExecutor
+        import ora.inference.streaming.server as srv
+
+        super().__init__(*args, **kwargs)
+        self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="jpeg")
+        self._decoded = {}
+        self._decode = srv.decode_jpeg_rgb
+        decoded, decode = self._decoded, srv.decode_jpeg_rgb
+
+        def lookup(payload, shape):
+            hit = decoded.pop(id(payload), None)
+            if hit is None or hit[0] is not payload or hit[1] != shape:
+                return decode(payload, shape)
+            if isinstance(hit[2], BaseException):
+                raise hit[2]
+            return hit[2]
+
+        srv.decode_jpeg_rgb = lookup
+
+    def _observation_from_message(self, message, camera_shapes=None):
+        if message.get("image_encoding") == "jpeg":
+            images = tuple(message.get("images") or ())
+            shapes = self.config.camera_shapes if camera_shapes is None else camera_shapes
+            if len(images) == len(shapes) and sum(h * w * c for h, w, c in shapes) <= self.config.max_message_size:
+                futs = [self._pool.submit(self._decode, im, sh) for im, sh in zip(images, shapes)]
+                for im, sh, f in zip(images, shapes, futs):
+                    try:
+                        self._decoded[id(im)] = (im, sh, f.result())
+                    except BaseException as e:   # raised where the official parser decodes this image
+                        self._decoded[id(im)] = (im, sh, e)
+        try:
+            return super()._observation_from_message(message, camera_shapes)
+        finally:
+            self._decoded.clear()
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -57,6 +98,7 @@ def main():
     ap.add_argument("--startup-warmup-prompt", default=None)
     ap.add_argument("--no-graphs", action="store_true")
     ap.add_argument("--no-speculate", action="store_true", help="no speculative turn for the re-sent frame")
+    ap.add_argument("--serial-jpeg", action="store_true", help="decode the cameras' JPEGs one after another")
     a = ap.parse_args()
     cams = a.camera or [f"{k}=450x600" for k in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")]
     keys, shapes = [], []
@@ -84,7 +126,7 @@ def main():
                               norm_stats=norm_stats, turns=a.startup_warmup_turns,
                               prompt=a.startup_warmup_prompt or DEFAULT_WARMUP_PROMPT)
 
-    server = StreamingInferenceServer(
+    server = (StreamingInferenceServer if a.serial_jpeg else _ParallelJpegServer)(
         backend,
         StreamingServerCfg(
             checkpoint_sha256=_sha256(a.policy / "model.safetensors"),
