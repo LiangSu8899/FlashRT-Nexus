@@ -25,6 +25,11 @@ class FastRuaAgent:
         self.fe = FastRuaTorchFrontendRtx(ckpt_dir, drafter_dir, max_seq=max_seq, prefill_chunk=prefill_chunk,
                                           draft_vocab=draft_vocab, drafter_fp4=drafter_fp4)
         self.session = PrefixSession(self.fe, host_slots=host_slots)
+        # the model's many long-lived Python objects out of the cyclic GC's scans: full collections otherwise land
+        # in random requests as 20-30 ms pauses
+        import gc
+        gc.collect()
+        gc.freeze()
 
     @torch.no_grad()
     def generate(self, messages: list, tools: list | None = None, max_tokens: int = 512, use_graph: bool = True):
