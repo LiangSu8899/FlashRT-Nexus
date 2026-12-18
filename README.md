@@ -1,6 +1,6 @@
 # FlashRT Nexus
 
-[Run Fast-RUA 27B in LIBERO on an RTX 5090](scenarios/fast_rua/README.md) with a local DFlash2 producer.
+[Fast-RUA LIBERO reference scenario](scenarios/fast_rua/README.md) uses an archived vLLM DFlash2 producer and Nexus host scheduling.
 
 **A state-first serving substrate for physical AI.**
 

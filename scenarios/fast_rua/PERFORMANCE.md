@@ -1,5 +1,7 @@
 # Measuring closed-loop behavior
 
+The model engine in this report is vLLM. The host experiments measure changes in the controller and scheduling under that engine. They establish no native FlashRT kernel or model performance.
+
 ## Historical comparison
 
 These data come from an earlier controlled sweep. Live12 is the predecessor of the code in this example. The current code changes KV capacity, pressure handling and scheduling. Its end-to-end success rate and speedup have not been estimated.
@@ -30,6 +32,8 @@ Resampling the 18 task identities with replacement, keeping seeds and repeats to
 Three selected dynamic starts with prior cache pressure were run five times per configuration. The reference ran first. A 256 MiB increase in the KV allocation was paired with a 256 MiB reduction in the soft free-memory thresholds. The hard 340 MiB admission floor stayed fixed. Handoffs rose from 0 to 13. Success changed from 14/15 to 15/15. On 14 matched successes the time fell from 18.479 to 17.314 seconds (6.30%). This small selected sample and fixed run order provide no general speedup guarantee. Those 30 trials are excluded from the 540 rows above.
 
 ## Reproduce the numbers without a GPU
+
+The three-start result depends heavily on `libero_object_t0` at seed 17. Excluding this start leaves nine shared successes totaling 153.4 s before and 154.8 s after the change. The latter took 0.91% longer.
 
 Run `python scenarios/fast_rua/evidence/summarize.py` from the Nexus root. [Historical rows](evidence/history.csv) and [capacity probe](evidence/capacity.csv) include the pairing keys and raw episode outcomes. The script checks for duplicate and incomplete pairs. p95 uses nearest rank.
 

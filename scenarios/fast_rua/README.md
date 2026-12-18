@@ -1,8 +1,17 @@
-# Fast-RUA 27B on an RTX 5090
+# Fast-RUA 27B on an RTX 5090 with a vLLM reference producer
+
+The model and DFlash2 draft run in vLLM. FlashRT RTC handles action chunks and Nexus schedules host work. The native FlashRT text target under development cannot serve this camera loop. All timings here describe the reference setup.
 
 This scenario runs a local Fast-RUA policy in a **closed-loop LIBERO-PRO simulation**. A 20 Hz MuJoCo loop continues to advance while the model thinks. During decoding, fresh images can cancel the current answer. During motion, Nexus may schedule a short speculative tool call. A completed answer still has to match the actual contact, motion, destination and camera evidence before it can be used.
 
-Start with the [FlashRT producer and conversion instructions](https://github.com/flashrt-project/FlashRT/blob/feat/feedback-gated-action-handoff/examples/blackwell/fast_rua/README.md). They create the sibling checkouts, private engine environment and local weights used below. For the tested configuration use physical device 0, a dedicated RTX 5090 with 32 GB, Linux x86-64 with working NVIDIA EGL, CUDA 13, Python 3.12, CMake and a C++17 compiler. The simulation uses the FlashRT Python RTC runner and Nexus CPU worker ABI. It needs no Pi0.5 checkpoint or native Pi0.5 backend.
+Follow the [archived setup and conversion instructions](https://github.com/flashrt-project/FlashRT/blob/d0ea14546d0ac67b85b05a0cddd540e0dc3316cb/examples/blackwell/fast_rua/README.md) in a fresh directory. Immediately after the FlashRT clone and before installing dependencies, pin that new checkout with the commands below. Use a separate directory for native FlashRT development.
+
+```bash
+git -C "$ROOT/FlashRT" fetch origin d0ea14546d0ac67b85b05a0cddd540e0dc3316cb
+git -C "$ROOT/FlashRT" checkout --detach d0ea14546d0ac67b85b05a0cddd540e0dc3316cb
+```
+
+Use physical device 0, a dedicated RTX 5090 with 32 GB, Linux x86-64 with working NVIDIA EGL, CUDA 13, Python 3.12, CMake and a C++17 compiler. No Pi0.5 checkpoint or native Pi0.5 backend is needed.
 
 ## Run one episode
 

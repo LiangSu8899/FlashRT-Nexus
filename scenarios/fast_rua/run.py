@@ -79,6 +79,12 @@ def options():
 
 
 def prepare(a):
+    producer = a.flashrt / "examples/blackwell/fast_rua"
+    if not all((producer / name).is_file() for name in ("server.py", "vision.py")):
+        raise FileNotFoundError(
+            "This scenario needs the archived vLLM reference at FlashRT d0ea145. "
+            "See scenarios/fast_rua/README.md for the isolated checkout."
+        )
     if not __debug__ or os.getenv("CUDA_VISIBLE_DEVICES", "0") != "0":
         raise RuntimeError("Use physical GPU 0 with Python assertions enabled")
     root = a.run
@@ -108,7 +114,6 @@ def prepare(a):
         if name != "datasets" and not path.is_dir():
             raise FileNotFoundError(path)
     (root / "libero/config.yaml").write_text(json.dumps(paths, default=str))
-    producer = a.flashrt / "examples/blackwell/fast_rua"
     private = dict(
         HOME=str(root / "home"),
         XDG_CACHE_HOME=str(root / "cache"),
