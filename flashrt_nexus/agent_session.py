@@ -144,6 +144,15 @@ class PrefixSession:
         self.min_gap = min_gap
         self.stats = SessionStats()
 
+    def reset(self):
+        """Forget the resident sequence and every capsule (pinned ones too); counters start over."""
+        for c in self.capsules:
+            self.store.release(c.slot)
+        self.capsules = []
+        self.keys = self.keys[:0]
+        self.model.reset()
+        self.stats = SessionStats()
+
     # ------------------------------------------------------------------------------------------- admission
     def admit(self, keys: np.ndarray) -> Admission:
         """Bring the model to a state that is a prefix of ``keys``; returns where to start prefilling.
