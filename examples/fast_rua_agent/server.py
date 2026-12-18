@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import time
 import uuid
 
@@ -34,7 +35,14 @@ def build_app(engine, served_name: str) -> FastAPI:
     async def models():
         return {"object": "list", "data": [{"id": served_name, "object": "model", "owned_by": "flashrt"}]}
 
+    dump = os.environ.get("FRT_AGENT_DUMP_DIR")   # debugging: every request body saved before it runs
+    seq = [0]
+
     def run(body):
+        if dump:
+            seq[0] += 1
+            with open(os.path.join(dump, f"req_{seq[0]:05d}.json"), "w") as f:
+                json.dump(body, f)
         max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 512)
         return engine.generate(body["messages"], body.get("tools"), max_tokens=max_tokens)
 
