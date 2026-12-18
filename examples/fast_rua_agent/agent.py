@@ -22,15 +22,15 @@ class FastRuaAgent:
     def __init__(self, ckpt_dir: str, drafter_dir: str, max_seq: int = 16384, prefill_chunk: int = 1024,
                  host_slots: int = 24, draft_vocab=None, drafter_fp4: bool = False, single_segment: bool | None = None):
         """single_segment: capsules before the prompt end are captured inside one prefill segment instead of
-        splitting the prefill at them (env FRT_AGENT_SINGLE_SEGMENT=1). Off by default: one segment mixes the
-        segments' rows under one NVFP4 activation scale; through the session, teacher-forced top-1 98.85% -> 98.53%
-        and KL 0.0028 -> 0.0029 against BF16, one closed-loop episode lost (2026-12-18), for ~10 ms of prefill."""
+        splitting the prefill at them (default; env FRT_AGENT_SINGLE_SEGMENT=0 splits). Same accuracy within the
+        gates' noise (session teacher forcing 98.47% / KL 0.0030 vs split 98.42% / 0.0031; closed loop seeds 4-9:
+        27/36 vs 25/36), ~10 ms less prefill per request."""
         from flash_rt.frontends.torch.fast_rua_rtx import FastRuaTorchFrontendRtx, Timing
         self._Timing = Timing
         self.fe = FastRuaTorchFrontendRtx(ckpt_dir, drafter_dir, max_seq=max_seq, prefill_chunk=prefill_chunk,
                                           draft_vocab=draft_vocab, drafter_fp4=drafter_fp4)
         self.session = PrefixSession(self.fe, host_slots=host_slots)
-        self.single_segment = (os.environ.get("FRT_AGENT_SINGLE_SEGMENT", "0") == "1") if single_segment is None \
+        self.single_segment = (os.environ.get("FRT_AGENT_SINGLE_SEGMENT", "1") != "0") if single_segment is None \
             else single_segment
         self._frozen = False
 
