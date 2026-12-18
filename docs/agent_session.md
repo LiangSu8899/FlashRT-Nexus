@@ -42,15 +42,20 @@ The last prompt row is always recomputed (its logits give the first token).
 
 The engine passes the rows where later turns may diverge: the end of the shared system prompt (pinned: shared
 across conversations), the start of each user message that holds a picture (harnesses drop old pictures) and the
-prompt end. Prefill runs in segments split at those rows and captures after each.
+prompt end. The capture at the prompt end is taken after the prefill (`at_cut`); the others are taken inside one
+prefill segment: `PrefixSession.cut_sink(keys, row, pos)` hands out a staging buffer as views shaped like the state
+regions, the frontend fills them in stream order while it computes (the recurrent layers commit in pieces split at
+the row and copy their state out; positional KV needs nothing) and calls `sink.commit()`. Splitting the prefill at
+every capture point instead reads all weights once more per split (FRT_AGENT_SINGLE_SEGMENT=0 restores it).
 
 Capture is a stream-ordered device copy into a staging slot, then an asynchronous copy to the pinned pool on a
-side stream; restore is a host-to-device copy in stream order. Nothing blocks the request.
+non-blocking side stream (work on the legacy default stream would otherwise wait for it); restore is a
+host-to-device copy in stream order. Nothing blocks the request.
 
 ## Adapting another model
 
 - implement the port in the model's frontend (the four methods above) and expose `prepare` / `prefill(start,
-  cuts, at_cut)` / `decode` / `respond`;
+  cuts, at_cut, cut_sink)` / `decode` / `respond` (`cut_sink` optional: without it, split at the cuts);
 - keep chat rendering in the frontend: the session only sees keys, boundaries and positions;
 - size the host pool (`host_slots`) for the expected number of live capsules x state bytes.
 

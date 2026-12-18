@@ -102,29 +102,42 @@ class CapsuleStore:
     def _flat(self):
         return [t.view(-1).view(torch.int64) for _, t in self.regions]
 
-    def capture(self) -> tuple[int, torch.cuda.Event] | None:
-        """Freeze the regions (stream-ordered on the current stream); returns (slot, ready event)."""
+    def stage(self) -> tuple[int, dict]:
+        """A staging buffer for the model to fill in stream order (a capture taken inside a computation):
+        (k, {region name: view shaped like the region}). Hand it to finish(k) once filled."""
+        k = self._next
+        self._next = (self._next + 1) % len(self.staging)
+        torch.cuda.current_stream().wait_event(self.staging_free[k])
+        st, views, off = self.staging[k], {}, 0
+        for name, t in self.regions:
+            n = t.numel() * t.element_size() // 8
+            views[name] = st[off:off + n].view(t.dtype).view(t.shape)
+            off += n
+        return k, views
+
+    def finish(self, k: int) -> tuple[int, torch.cuda.Event] | None:
+        """After staging buffer k is filled (stream order): a host slot and the asynchronous copy into it."""
         if not self.free:
             return None
         slot = self.free.pop(0)
-        k = self._next
-        self._next = (self._next + 1) % len(self.staging)
-        cur = torch.cuda.current_stream()
-        cur.wait_event(self.staging_free[k])
-        st = self.staging[k]
-        off = 0
-        for f in self._flat():
-            st[off:off + f.numel()].copy_(f, non_blocking=True)
-            off += f.numel()
         staged = torch.cuda.Event()
-        staged.record(cur)
+        staged.record(torch.cuda.current_stream())
         self.side.wait_event(staged)
         with torch.cuda.stream(self.side):
-            self.host[slot].copy_(st, non_blocking=True)
+            self.host[slot].copy_(self.staging[k], non_blocking=True)
             done = torch.cuda.Event()
             done.record(self.side)
         self.staging_free[k] = done
         return slot, done
+
+    def capture(self) -> tuple[int, torch.cuda.Event] | None:
+        """Freeze the regions (stream-ordered on the current stream); returns (slot, ready event)."""
+        if not self.free:
+            return None
+        k, views = self.stage()
+        for name, t in self.regions:
+            views[name].copy_(t, non_blocking=True)
+        return self.finish(k)
 
     def restore(self, slot: int, ready: torch.cuda.Event | None):
         """Copy a capsule back into the live regions, stream-ordered on the current stream."""
@@ -139,6 +152,13 @@ class CapsuleStore:
 
     def release(self, slot: int):
         self.free.append(slot)
+
+
+@dataclass
+class CutSink:
+    """Staging views of one capture inside a computation (see PrefixSession.cut_sink)."""
+    views: dict
+    commit: object
 
 
 @dataclass
@@ -232,6 +252,31 @@ class PrefixSession:
             self.capsules.remove(v)
             self.stats.evicted += 1
             got = self.store.capture()
+        slot, ready = got
+        self.capsules.append(Capsule(length, pos, slot, dig, pinned, ready))
+        self.capsules.sort(key=lambda c: c.length)
+        self.stats.captured += 1
+
+    def cut_sink(self, keys: np.ndarray, length: int, pos: int, pinned: bool = False) -> "CutSink | None":
+        """A capture of the state at ``length`` committed rows taken inside the model's computation (the model
+        fills ``sink.views`` in stream order, then calls ``sink.commit()``); None if that capsule exists."""
+        dig = prefix_digest(keys, length)
+        if any(c.length == length and c.digest == dig for c in self.capsules):
+            return None
+        k, views = self.store.stage()
+        return CutSink(views, lambda: self._commit_staged(k, length, pos, pinned, dig))
+
+    def _commit_staged(self, k: int, length: int, pos: int, pinned: bool, dig):
+        got = self.store.finish(k)
+        if got is None:          # pool full: evict the oldest unpinned capsule and retry once
+            victims = [c for c in self.capsules if not c.pinned]
+            if not victims:
+                return
+            v = victims[0]
+            self.store.release(v.slot)
+            self.capsules.remove(v)
+            self.stats.evicted += 1
+            got = self.store.finish(k)
         slot, ready = got
         self.capsules.append(Capsule(length, pos, slot, dig, pinned, ready))
         self.capsules.sort(key=lambda c: c.length)
