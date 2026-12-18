@@ -1,5 +1,7 @@
 # FlashRT Nexus
 
+[Run Fast-RUA 27B in LIBERO on an RTX 5090](scenarios/fast_rua/README.md) with a local DFlash2 producer.
+
 **A state-first serving substrate for physical AI.**
 
 FlashRT Nexus connects FlashRT replay, robot runtimes, and agent workflows through one
