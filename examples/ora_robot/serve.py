@@ -1,0 +1,110 @@
+"""Serve an Ora policy with the FlashRT native backend behind the official Ora streaming server.
+
+Same wire protocol, admission, cameras and contract fields as ``scripts/serve_qwen35_trt_streaming.py``; the model
+is FlashRT's ``OraRtx`` (native kernels, CUDA graphs, DFlash 2) and the episode session is
+``examples/ora_robot/session.py``. Run from an Ora checkout (``ora`` importable) with FlashRT on the path:
+
+  python -m examples.ora_robot.serve --policy .../policy-nvfp4 --drafter .../dflash2-nvfp4 --port 23171 \\
+      --camera base_0_rgb=450x600 --camera left_wrist_0_rgb=450x600 --camera right_wrist_0_rgb=450x600
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+import torch  # noqa: E402
+
+from ora.data.norm_stats import NormStatsRegistry  # noqa: E402
+from ora.data.robots import get_robot_config  # noqa: E402
+from ora.inference.streaming import StreamingInferenceServer, StreamingServerCfg  # noqa: E402
+from ora.inference.streaming.startup_warmup import DEFAULT_WARMUP_PROMPT, warm_up_backend  # noqa: E402
+
+from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
+from flash_rt.models.ora.program_rtx import OraRtx  # noqa: E402
+
+from .session import OraFlashRtBackend  # noqa: E402
+
+EMBODIMENT = "xdof_bimanual_chunk_rel_eef_rot6d_measured_anchor"
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for b in iter(lambda: f.read(16 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--policy", type=Path, required=True)
+    ap.add_argument("--drafter", type=Path, default=None)
+    ap.add_argument("--camera", action="append", default=[], help="KEY=HEIGHTxWIDTH, in model order")
+    ap.add_argument("--embodiment-id", default=EMBODIMENT)
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=23171)
+    ap.add_argument("--max-context-tokens", type=int, default=16384)
+    ap.add_argument("--action-temperature", type=float, default=0.05)
+    ap.add_argument("--action-top-k", type=int, default=25)
+    ap.add_argument("--startup-warmup-turns", type=int, default=3)
+    ap.add_argument("--startup-warmup-prompt", default=None)
+    ap.add_argument("--no-graphs", action="store_true")
+    a = ap.parse_args()
+    cams = a.camera or [f"{k}=450x600" for k in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")]
+    keys, shapes = [], []
+    for c in cams:
+        k, hw = c.split("=", 1)
+        h, w = (int(x) for x in hw.lower().split("x"))
+        keys.append(k)
+        shapes.append((h, w, 3))
+    t0 = time.perf_counter()
+    model = OraRtx(a.policy, a.drafter, max_seq=a.max_context_tokens, camera_shapes=[s[:2] for s in shapes],
+                   action_temperature=a.action_temperature, action_top_k=a.action_top_k)
+    if tuple(keys) != model.L.CAMERAS:
+        raise ValueError(f"cameras must be {model.L.CAMERAS} in this order")
+    robot = get_robot_config(a.embodiment_id)
+    norm_stats = NormStatsRegistry.from_json(str(a.policy / "norm_stats.json")).get(a.embodiment_id)
+    cfg = json.loads((a.policy / "ora_config.json").read_text())
+    backend = OraFlashRtBackend(model)
+
+    def image_tokens(shape):
+        h, w = smart_resize(shape[0], shape[1], model.L.patch * model.L.merge)
+        return (h // model.L.patch) * (w // model.L.patch) // model.L.merge ** 2
+
+    async def warm(sh):
+        await warm_up_backend(backend, camera_shapes=sh, state_dim=robot.state.dim, action_space_id=a.embodiment_id,
+                              norm_stats=norm_stats, turns=a.startup_warmup_turns,
+                              prompt=a.startup_warmup_prompt or DEFAULT_WARMUP_PROMPT)
+
+    server = StreamingInferenceServer(
+        backend,
+        StreamingServerCfg(
+            checkpoint_sha256=_sha256(a.policy / "model.safetensors"),
+            config_sha256=_sha256(a.policy / "ora_config.json"),
+            camera_keys=tuple(keys), camera_shapes=tuple(shapes), state_dim=robot.state.dim,
+            action_space_id=a.embodiment_id, action_horizon=int(cfg.get("emitted_action_horizon", 5)),
+            action_dim=robot.action.dim, replan_stride=int(cfg["trained_replan_stride"]),
+            action_start_offset_steps=int(cfg["trained_action_start_offset_steps"]),
+            max_context_tokens=a.max_context_tokens, host=a.host, port=a.port),
+        image_tokens=image_tokens, warm_cameras=warm)
+
+    async def serve():
+        await warm(tuple(shapes))                       # eager pass: every kernel loaded, then capture the graphs
+        if not a.no_graphs:
+            await asyncio.get_running_loop().run_in_executor(backend.ex, model.capture_all)
+            await warm(tuple(shapes))
+        print(f"ORA_NATIVE_READY load+warm {time.perf_counter() - t0:.1f} s, "
+              f"allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB", flush=True)
+        await server.run()
+
+    asyncio.run(serve())
+
+
+if __name__ == "__main__":
+    main()
