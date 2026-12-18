@@ -46,9 +46,8 @@ prompt end. The capture at the prompt end is taken after the prefill (`at_cut`);
 prefill segment: `PrefixSession.cut_sink(keys, row, pos)` hands out a staging buffer as views shaped like the state
 regions, the frontend fills them in stream order while it computes (the recurrent layers commit in pieces split at
 the row and copy their state out; positional KV needs nothing) and calls `sink.commit()`. Splitting the prefill at
-every capture point instead reads all weights once more per split. The example agent still splits by default
-(FRT_AGENT_SINGLE_SEGMENT=1 for one segment): its NVFP4 activations share one scale per GEMM call, and one segment
-mixed the segments' rows under it (teacher-forced KL 0.0028 -> 0.0029, top-1 98.85% -> 98.53%).
+every capture point instead reads all weights once more per split (FRT_AGENT_SINGLE_SEGMENT=0 restores it). Both
+pass the same accuracy checks within their noise.
 
 Capture is a stream-ordered device copy into a staging slot, then an asynchronous copy to the pinned pool on a
 non-blocking side stream (work on the legacy default stream would otherwise wait for it); restore is a
