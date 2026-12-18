@@ -155,6 +155,7 @@ class OraFlashRtBackend:
     """StreamingBackend over one resident OraRtx (one episode at a time on this GPU)."""
 
     supports_chat_attachments = False
+    supports_decode_options_override = True   # per-observation action T / top-k; text is greedy (T = 0 only)
 
     def __init__(self, model):
         self.m = model
