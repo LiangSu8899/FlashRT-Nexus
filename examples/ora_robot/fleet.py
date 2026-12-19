@@ -10,7 +10,11 @@ reasoning turn at a time -- and the scheduler decides between units which robot'
   * a reasoning turn runs one round at a time, so another robot's action request waits for at most one unit;
   * the first chunk of an episode and the chunk after a reasoning turn have no deadline (the robot is waiting): they may
     be held a little so that this robot's requests, which follow the chunk on a fixed period, fall between the other
-    robots' (`place_phase`).
+    robots' (`place_phase`);
+  * after a reasoning turn the client sends the same frame again for the action: that turn is computed ahead as idle
+    work under a capsule, when no other robot's expected request would be late for it. The request then finds it
+    done (or in flight: it lends the turn its class); a different observation cancels it and the capsule is restored
+    (state and random stream: nothing of it remains).
 
 The wire protocol, admission, cameras and contract fields are the official server's. See docs/robot_fleet.md.
 """
@@ -24,12 +28,12 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
                                              BackendTaskDoneEvent, BackendTextDeltaEvent, EpisodeContext, Route,
                                              StreamingChat, StreamingObservation)
 
-from flashrt_nexus.stage_scheduler import ACTION, TEXT, StageScheduler, Unit, next_arrival, place_phase
+from flashrt_nexus.stage_scheduler import ACTION, IDLE, TEXT, StageScheduler, Unit, next_arrival, place_phase
 
 if __package__:
-    from .session import VisionCandidate
+    from .session import VisionCandidate, _same_observation
 else:   # run as a file
-    from session import VisionCandidate
+    from session import VisionCandidate, _same_observation
 
 _DONE = object()
 
@@ -45,7 +49,9 @@ class OraFleetSession:
         self.waiting = True          # the robot is not playing a chunk (episode start, after a reasoning turn)
         self.turnaround = backend.turnaround   # a chunk reaching the robot -> its next observation here (measured)
         self.released = None         # when the last chunk without a deadline went out
-        self.stats = dict(requests=0, late=0, held_ms=0.0)
+        self.spec = None             # a finished speculative turn: (observation, capsule, route, result, ...)
+        self.spec_turn = None        # ... and its turn in the scheduler
+        self.stats = dict(requests=0, late=0, held_ms=0.0, spec_hits=0, spec_misses=0, spec_text=0, spec_cancelled=0)
 
     # ------------------------------------------------------------------------------------------ official protocol
     async def infer(self, observation: StreamingObservation):
@@ -61,8 +67,18 @@ class OraFleetSession:
         # a waiting robot has no chunk due: its turn is not an action deadline for the others to yield to, but it
         # is served before reasoning rounds (TEXT turns are ordered least recently run first)
         waiting = self.waiting
-        turn = sched.submit(self.slot, self._turn(observation, emit), "observe", TEXT if waiting else ACTION,
-                            None if waiting else arrival + b.budget, on_done=lambda t: emit(_DONE))
+        st, self.spec_turn, turn = self.spec_turn, None, None
+        if st is not None and sched.finished(st):
+            if self.spec is not None and _same_observation(observation, self.spec[0]):
+                self._take_spec(observation, q.put_nowait)      # the predicted turn is done: nothing to schedule
+                q.put_nowait(_DONE)
+                turn = st
+        elif st is not None and not _same_observation(observation, st.predicted):
+            sched.cancel(st)             # not the predicted frame: undo it before this request's turn
+            self.stats["spec_cancelled"] += 1
+        if turn is None:                 # (behind a predicted turn still in flight: it gets this turn's class)
+            turn = sched.submit(self.slot, self._turn(observation, emit), "observe", TEXT if waiting else ACTION,
+                                None if waiting else arrival + b.budget, on_done=lambda t: emit(_DONE))
         self.stats["requests"] += 1
         while True:
             ev = await q.get()
@@ -85,10 +101,13 @@ class OraFleetSession:
             elif isinstance(ev, BackendRouteEvent) and ev.route == Route.TEXT:
                 self.waiting = True          # a reasoning turn: the robot stops until the next chunk
             yield ev
-        if turn.error is not None:
+        if turn.error is not None and turn is not st:
             raise turn.error
         if self.waiting and not self.closed:
             sched.expect(self.slot, sched.clock() + 0.002)            # the same frame comes again at once
+            if b.speculate and turn is not st and turn.result == "text":
+                self.spec_turn = sched.submit(self.slot, self._spec(observation), "observe", IDLE)
+                self.spec_turn.predicted = observation
 
     async def infer_chat(self, chat: StreamingChat):
         raise NotImplementedError("operator chat is not served by the native backend")
@@ -100,12 +119,16 @@ class OraFleetSession:
     async def close(self) -> None:
         if not self.closed:
             self.closed = True
+            if self.spec_turn is not None:
+                self.b.sched.cancel(self.spec_turn)
             # after the session's queued turns: the slot is free only once nothing of this episode runs
             await asyncio.get_running_loop().run_in_executor(None, self.b.sched.call, self.slot, lambda: None)
             self.b.release(self.slot)
 
     # ------------------------------------------------------------------------------------------ worker thread
     def _reset(self):
+        # the session's earlier turns are done (turn order): a finished prediction belongs to the old episode
+        self.spec = self.spec_turn = None
         self.m.reset_session(seed=self.b.seed_of(self.ctx))
         self.vision.clear()
         self.physical = 0
@@ -118,15 +141,58 @@ class OraFleetSession:
             "server.resident_tokens": int(m.preserved_len), "server.physical_tokens": int(self.physical),
             "server.action_tokens": len(r.tokens), "server.vision_reused": reused,
             "server.session_switches": st["switches"], "server.deferred_units": st["deferred"],
+            "server.speculative_hits": self.stats["spec_hits"], "server.speculative_misses": self.stats["spec_misses"],
             "anti_stall.guard_enabled": True, "anti_stall.guard_position": used[1] + 1,
             "anti_stall.next_guard_position": nxt[1] + 1, "anti_stall.repeat_attempted": r.repeat_triggered,
             "anti_stall.adaptive_temperature_enabled": True, "anti_stall.base_action_temperature": m.t_base,
             "anti_stall.action_temperature": used[0], "anti_stall.next_action_temperature": nxt[0]}))
 
+    def _spec(self, obs: StreamingObservation):
+        """The turn of the frame the client is about to send again, ahead of it, under a capsule."""
+        m = self.m
+        t0 = time.perf_counter()
+        cap = m.capsule()
+        try:
+            used = m.sampling_state()
+            tm = {}
+            route = m.observe(obs.images, obs.state, timing=tm, reuse_vision=True)
+            if not m.L.is_action(route):
+                self.stats["spec_text"] += 1
+                m.restore(cap)
+                return
+            yield Unit("act")
+            r = m.act(timing=tm)
+            self.spec = (obs, cap, route, r, tm, used, m.sampling_state(), (time.perf_counter() - t0) * 1e3,
+                         m.turn_rows)
+        except BaseException:        # cancelled (another frame came) or failed: back to the turn boundary
+            m.restore(cap)
+            raise
+
+    def _take_spec(self, obs: StreamingObservation, emit) -> bool:
+        if self.spec is None:
+            return False
+        pred, cap, route, r, tm, used, nxt, spec_ms, rows = self.spec
+        self.spec = None
+        if not _same_observation(obs, pred):
+            self.m.restore(cap)                   # the prediction was wrong: back to the turn boundary
+            self.stats["spec_misses"] += 1
+            return False
+        self.stats["spec_hits"] += 1
+        self.physical += rows + 7
+        emit(BackendRouteEvent(Route.ACTION, route))
+        timing = dict(prepare_ms=0.0, vision_ms=tm["vision_ms"], prefill_ms=tm["prefill_ms"], route_ms=tm["route_ms"],
+                      action_ms=tm["action_ms"], decode_ms=tm["fsq_ms"], speculated_ms=spec_ms, speculative=1.0,
+                      graph_ms=0.0, vision_reused=1.0, total_ms=0.0)
+        emit(BackendActionResult(token_ids=tuple(r.tokens), actions=r.actions, timing=timing))
+        self._debug(emit, r, used, nxt, 0.0, True)
+        return True
+
     def _turn(self, obs: StreamingObservation, emit):
         """One request as units (the scheduler binds the model to this session before each)."""
         m, L = self.m, self.m.L
         t0 = time.perf_counter()
+        if self._take_spec(obs, emit):
+            return "action"
         if obs.text_temperature not in (None, 0, 0.0):
             raise ValueError("native backend: text sampling at T > 0 is not implemented")
         if obs.action_temperature is not None or obs.action_top_k is not None:
@@ -154,12 +220,12 @@ class OraFleetSession:
                           queued_ms=(t_act - t_obs) * 1e3, vision_reused=float(reuse), total_ms=(now - t0) * 1e3)
             emit(BackendActionResult(token_ids=tuple(r.tokens), actions=r.actions, timing=timing))
             self._debug(emit, r, used, m.sampling_state(), timing["total_ms"], reuse)
-            return
+            return "action"
         if route == L.done:
             emit(BackendRouteEvent(Route.TEXT, route))
             emit(BackendTaskDoneEvent(route))
             m.finish_done()
-            return
+            return "done"
         emit(BackendRouteEvent(Route.TEXT, route))
         m.think_begin()                       # with observe(): the turn's rows are still in the model's buffers
         text_ids, shown, rounds = [], "", 0
@@ -180,6 +246,8 @@ class OraFleetSession:
                   f"turn_ms={(time.perf_counter() - t0) * 1e3:.1f} resident={m.preserved_len}", flush=True)
         if r.route == "done":
             emit(BackendTaskDoneEvent(L.done))
+            return "done"
+        return "text"
 
 
 class OraFleetBackend:
@@ -189,12 +257,14 @@ class OraFleetBackend:
     supports_decode_options_override = True   # per-observation action T / top-k; text is greedy (T = 0 only)
 
     def __init__(self, model, robots: int = 2, budget_ms: float = 100.0, period_ms: float = 1000 * 5 / 30,
-                 phase_hold_ms: float = 60.0, turnaround_ms: float = 12.0, log_text: bool = True):
+                 phase_hold_ms: float = 60.0, turnaround_ms: float = 12.0, speculate: bool = True,
+                 log_text: bool = True):
         """budget_ms: an action chunk is due this long after its request arrives here (the reference station needs
         it 340/3 ms after the previous chunk started; the observation takes ~12 ms from there to here)."""
         self.m = model
         self.budget, self.period, self.phase_hold = budget_ms / 1e3, period_ms / 1e3, phase_hold_ms / 1e3
         self.turnaround = turnaround_ms / 1e3
+        self.speculate = speculate
         self.log_text = log_text
         self.sched = StageScheduler(model, budget_ms=budget_ms,
                                     estimates={"observe": 0.034, "act": 0.017, "round": 0.008, "think_end": 0.004})

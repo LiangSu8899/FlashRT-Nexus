@@ -193,6 +193,32 @@ class StageSchedulerTest(unittest.TestCase):
         s.run_next()
         self.assertEqual(tr[0], ("a", "observe"))
 
+    def test_turn_behind_a_less_urgent_one_lends_it_its_class(self):
+        s, clock, port = make()
+        tr = []
+        s.submit("a", action(s, clock, port, "a", tr), "observe", IDLE)            # speculative
+        s.submit("t", text(s, clock, port, "t", tr, 3), "observe", TEXT)
+        s.run_next()                                                              # the text turn goes first
+        self.assertEqual(tr, [("t", "observe")])
+        s.submit("a", action(s, clock, port, "a", tr), "observe", ACTION, deadline=clock.t + 0.1)
+        s.run_next(); s.run_next()                                                # now a's speculative turn does
+        self.assertEqual(tr[1:], [("a", "observe"), ("a", "act")])
+
+    def test_own_expected_request_does_not_block_the_session(self):
+        s, clock, port = make(est={"observe": 0.090, "act": 0.017})
+        ran = []
+
+        def gen():
+            ran.append(1)
+            return None
+            yield
+        s.expect("a", clock.t + 0.002)
+        s.submit("a", gen(), "observe", IDLE)                 # the work of that very request, ahead of it
+        self.assertTrue(s.run_next())
+        s.expect("b", clock.t + 0.002)
+        s.submit("a", gen(), "observe", IDLE)                 # another robot's request would be late: wait
+        self.assertFalse(s.run_next())
+
     def test_error_ends_the_turn_and_is_reported(self):
         s, clock, port = make()
         got = []

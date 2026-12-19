@@ -130,7 +130,8 @@ def main():
     norm_stats = NormStatsRegistry.from_json(str(a.policy / "norm_stats.json")).get(a.embodiment_id)
     cfg = json.loads((a.policy / "ora_config.json").read_text())
     fleet = a.fleet or a.robots > 1
-    backend = (OraFleetBackend(model, robots=a.robots, budget_ms=a.budget_ms, phase_hold_ms=a.phase_hold_ms) if fleet
+    backend = (OraFleetBackend(model, robots=a.robots, budget_ms=a.budget_ms, phase_hold_ms=a.phase_hold_ms,
+                               speculate=not a.no_speculate) if fleet
                else OraFlashRtBackend(model, speculate=not a.no_speculate))
 
     def image_tokens(shape):
