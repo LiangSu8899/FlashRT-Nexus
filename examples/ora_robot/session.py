@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures as cf
+import logging
 import time
 
 import numpy as np
@@ -29,6 +30,7 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
                                              BackendTaskDoneEvent, BackendTextDeltaEvent, EpisodeContext, Route,
                                              StreamingChat, StreamingObservation)
 
+_LOG = logging.getLogger(__name__)
 _DONE = object()
 
 
@@ -88,7 +90,7 @@ class OraFlashRtSession:
         await fut   # re-raise worker failures
         if self.speculate and self.last_text is not None and not self.closed:
             # the generator ends now (text_done goes out); the worker computes the re-sent frame's turn meanwhile
-            self.spec_fut = loop.run_in_executor(self.ex, self._speculate, self.last_text)
+            self.spec_fut = self.ex.submit(self._speculate, self.last_text)
             self.last_text = None
 
     async def infer_chat(self, chat: StreamingChat):
@@ -103,12 +105,20 @@ class OraFlashRtSession:
 
     # ------------------------------------------------------------------------------------------ worker thread
     def _reset(self):
+        # The single worker has finished any queued prediction. Its capsule belongs to the old episode.
+        self.spec = None
+        self.spec_fut = None
+        self.last_text = None
         self.m.reset()
         self.vision.clear()
         self.physical = 0
 
     def _turn(self, obs: StreamingObservation, emit):
         try:
+            if self.spec_fut is not None:
+                # The prediction ran earlier on this worker. Never continue after a failed rollback.
+                self.spec_fut.result(timeout=0)
+                self.spec_fut = None
             if not self._take_speculation(obs, emit):
                 self._turn_body(obs, emit)
         finally:
@@ -119,15 +129,19 @@ class OraFlashRtSession:
         m = self.m
         t0 = time.perf_counter()
         cap = m.capsule()
-        used = m.sampling_state()
-        tm = {}
-        route = m.observe(obs.images, obs.state, timing=tm, reuse_vision=True)
-        if not m.L.is_action(route):
-            m.restore(cap)
+        try:
+            used = m.sampling_state()
+            tm = {}
+            route = m.observe(obs.images, obs.state, timing=tm, reuse_vision=True)
+            if m.L.is_action(route):
+                r = m.act(timing=tm)
+                self.spec = (obs, cap, route, r, tm, used, m.sampling_state(),
+                             (time.perf_counter() - t0) * 1e3, m.turn_rows)
+                return
             self.counts["spec_text"] += 1
-            return
-        r = m.act(timing=tm)
-        self.spec = (obs, cap, route, r, tm, used, m.sampling_state(), (time.perf_counter() - t0) * 1e3, m.turn_rows)
+        except Exception:
+            _LOG.warning("Ora speculative turn failed, reverting to the last turn boundary", exc_info=True)
+        m.restore(cap)
 
     def _take_speculation(self, obs: StreamingObservation, emit) -> bool:
         if self.spec is None:
@@ -165,8 +179,9 @@ class OraFlashRtSession:
         t0 = time.perf_counter()
         if obs.text_temperature not in (None, 0, 0.0):
             raise ValueError("native backend: text sampling at T > 0 is not implemented")
-        if obs.action_temperature is not None:
-            m.set_action_sampling(obs.action_temperature, obs.action_top_k)
+        if obs.action_temperature is not None or obs.action_top_k is not None:
+            temperature = m.t_base if obs.action_temperature is None else obs.action_temperature
+            m.set_action_sampling(temperature, obs.action_top_k)
         reuse = self.vision.matches(obs.images)
         prompt = self.ctx.prompt if m.opening else None
         tm = {}
