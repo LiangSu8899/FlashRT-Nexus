@@ -143,6 +143,7 @@ tick.
 - [`docs/workers.md`](docs/workers.md): resident providers and action-chunk contracts.
 - [`docs/execution_service.md`](docs/execution_service.md): independent serving, remote clients and failure recovery.
 
+- [`docs/robot_fleet.md`](docs/robot_fleet.md): several robots on one GPU: the stage scheduler (deadlines, shared units), the robot clock, the Ora fleet backend.
 - [`docs/changes.md`](docs/changes.md): compatibility and migration notes.
 - [`docs/serve.md`](docs/serve.md): HTTP transport, Act API, manifest, demo deployment.
 - [`docs/embedded.md`](docs/embedded.md): no-HTTP Python entry for same-process loops.

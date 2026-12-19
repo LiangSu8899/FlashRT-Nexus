@@ -33,7 +33,8 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
                                              BackendTaskDoneEvent, BackendTextDeltaEvent, EpisodeContext, Route,
                                              StreamingChat, StreamingObservation)
 
-from flashrt_nexus.stage_scheduler import ACTION, IDLE, TEXT, StageScheduler, Unit, next_arrival, place_phase
+from flashrt_nexus.robot_clock import next_arrival, place_phase
+from flashrt_nexus.stage_scheduler import ACTION, IDLE, TEXT, StageScheduler, Unit
 
 if __package__:
     from .session import VisionCandidate, _same_observation

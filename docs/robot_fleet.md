@@ -1,0 +1,145 @@
+# Robot fleets (stage scheduler)
+
+Several robots served by one policy on one GPU. Reference implementation: `flashrt_nexus/stage_scheduler.py`
+(model-agnostic), `flashrt_nexus/robot_clock.py`; example backend for Ora behind the official streaming server:
+`examples/ora_robot/fleet.py`.
+
+## The workload
+
+A robot that plays action chunks is not a request queue.
+
+- **Requests are periodic.** The next observation is captured when a chunk starts playing, so each robot sends one
+  request per chunk period (Ora: 5 steps at 30 Hz = 166.7 ms), whatever the server's latency, as long as each chunk
+  is there before the previous one ends.
+- **The deadline is hard and known.** On the Ora reference station the next chunk is wanted about 113 ms after the
+  previous one started (the executor's lookahead); the observation takes about 12 ms from the station to the server,
+  which leaves about 100 ms at the server. A later chunk is counted as an underflow; a chunk that comes after the
+  previous one ended makes the robot wait.
+- **Some chunks have no deadline**, and they set the phase. The first chunk of an episode and the chunk after the
+  robot stopped to reason start on arrival; every later request follows that moment on the period.
+- **A request is a few units of known length.** For Ora on an RTX PRO 6000: observe (cameras, vision tower, prefill,
+  route) 33 ms, action tokens 17 ms, one verify round of a reasoning turn 8 ms. Between units the episode state is
+  consistent.
+- **Decoding is bound by memory bandwidth, prefill by compute.** The action tokens of several robots can share their
+  weight passes at almost no cost (2 / 3 / 4 robots: 18.8 / 20.7 / 22.9 ms instead of 16.5 each); observations
+  cannot.
+
+## Layers
+
+| Layer | Knows | Does not know |
+|---|---|---|
+| model frontend (`SessionPort`: FlashRT `OraRtx` sessions) | its episode state, how to bind the model to a session, the units of a turn, how to run a unit for several sessions | deadlines, protocols |
+| `StageScheduler` | turns, units, classes, deadlines, expected arrivals, shared units | models, kernels, protocols, robots |
+| `robot_clock` | the timing of a chunk-playing robot | models, the scheduler |
+| backend (`examples/ora_robot/fleet.py`) | the serving protocol; which requests have deadlines; speculation | kernels |
+
+## Scheduler
+
+A **turn** is a generator bound to a session. Each step runs one **unit** of model work and yields the next one:
+
+```python
+# sched.submit(session, turn(), "observe", ACTION, deadline): the turn and its first unit
+def turn():
+    route = model.observe(...)     # unit "observe"
+    result = yield Unit("act", share="act")
+    if result is None:             # resumed alone, bound to its session
+        result = model.act()
+    ...
+```
+
+One worker thread owns the model. Between units it picks the next turn and binds the model to that turn's session
+(`SessionPort.activate`, once per switch).
+
+| Class | Meaning | Order |
+|---|---|---|
+| `ACTION` | a robot runs out of actions at the deadline | earliest deadline first |
+| `TEXT` | someone waits, nothing is due (a reasoning turn; a robot that is stopped) | when no `ACTION` turn is ready, one unit at a time; after `text_slice` (50 ms) without a unit, ahead of them |
+| `IDLE` | nobody waits yet (speculation, tail work) | last |
+
+- **Expected arrivals.** `expect(session, time)` tells the scheduler when a session's next deadline request will
+  arrive. A `TEXT` or `IDLE` unit does not start when it would make such a request miss a deadline it would
+  otherwise meet.
+- **Session order.** Turns of a session run in submission order; the first one takes the most urgent class of those
+  behind it (a request that arrives behind its own speculative turn does not wait for idle time).
+- **Shared units.** `Unit(kind, share=name)`: turns that wait at the same shared unit run it together through
+  `shared[name](sessions)`; each is resumed with its result. A turn at a shared unit waits for another action turn
+  that is one unit short of it when that does not make it late and either the other would be late otherwise or three
+  or more sessions are active.
+- **Cancellation.** `cancel(turn)` raises `Cancelled` into the generator, bound to its session, before its next unit.
+
+The policy is `_pick` / `_share` / `fits`; a subclass can replace it (a throughput policy for lock-step rollouts has
+no deadlines and would fill shared units instead).
+
+## Robot clock
+
+`next_arrival(prev_arrival, delivered, period, turnaround)` predicts a robot's next request for `expect`.
+`place_phase(now, others, period, service, max_hold)` returns how long to hold a chunk that has no deadline so that
+the robot's later requests fall between the other robots' (two robots whose arrivals are closer than one request's
+service time make one of them wait every period).
+
+## Ora fleet backend
+
+```bash
+python examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafter <Ora-DFlash2-NVFP4> --port 23171 --robots 3
+```
+
+| Option | Default | |
+|---|---|---|
+| `--robots N` | 1 | concurrent episodes (N > 1, or `--fleet`, selects this backend) |
+| `--budget-ms` | 100 | an action chunk is due this long after its request arrives |
+| `--phase-hold-ms` | 60 | longest hold of a chunk without a deadline (0: never) |
+| `--no-batch` | | action turns never share their weight passes |
+| `--no-speculate` | | no speculative turn for the re-sent frame |
+
+A request is a turn of units `observe`, then `act` (shared) or reasoning rounds. After a reasoning turn the client
+sends the same frame again: that turn is computed ahead as an `IDLE` turn under a capsule and cancelled (state and
+random stream restored) if another frame arrives. After a shared action turn each robot's tail rows run as an `IDLE`
+turn of its own session. Every episode has its own random stream, seeded from the client's episode seed.
+
+## Measurements
+
+One RTX PRO 6000 Blackwell Server Edition, the Ora mixed NVFP4 / FP8 checkpoints with DFlash 2, the reference
+station (real-time clock, GPU rendering) and suite client, 3 tasks. Official: the Ora SGLang server (fast profile)
+and the Ora TensorRT-LLM server (one process per robot), same machine.
+
+Action request latency at the client (median) and chunks counted late by the station per episode (of 119):
+
+| Robots | This backend | Ora SGLang | Ora TensorRT-LLM |
+|---|---|---|---|
+| 1 | 57 ms, 6 late | 134 ms, 114 late | 90 ms, 6 late |
+| 2 | 58 ms, 5 late | 190 ms, 119 late | 173 ms, 110 late |
+| 3 | 87 ms, 12 late | 245 ms, 119 late | 273 ms, 118 late |
+
+| Robots | Wall time of a 20 s episode: this backend | Ora SGLang | Ora TensorRT-LLM |
+|---|---|---|---|
+| 1 | 20.4 s | 21.7 s | 21.1 s |
+| 2 | 20.7 s | 26.5 s | 24.8 s |
+| 3 | 21.6 s | 32.9 s | 37.4 s |
+
+The late chunks that remain with one or two robots are the reasoning turns themselves. Task success over these runs
+(12 episodes per row from two robots on): 5/6, 9/12, 9/12 here; 6/6, 11/12, 10/12 (SGLang); 6/6, 11/12, 9/12
+(TensorRT-LLM); the samples are small and one of the three tasks succeeds about half of the time with every server.
+
+With recorded observation streams replayed on the robots' clock (`examples/ora_robot/robots.py`, no simulator): 2 robots 56 ms median, 98% of the
+chunks on time; 3 robots 66-75 ms, 97-98%; 4 robots 135 ms, 42% (four observations alone take 132 of the 167 ms).
+An action request that arrives while another robot reasons takes 56 ms, as any other.
+
+## Correctness
+
+- The official session-isolation test (`serving/sglang/scripts/isolation_test.py`, 4 clients, 12 and 40 turns): every
+  client's transcript is identical alone and concurrent.
+- FlashRT `tests/test_ora_rtx_sessions.py`: sessions advanced unit by unit in random orders, and action turns shared
+  by 2 and 3 sessions, equal their solo runs bit for bit (tokens, actions, the whole state after every unit).
+- `tests/test_stage_scheduler.py`, `tests/test_robot_clock.py`, `tests/test_ora_robot_fleet.py`: the scheduler and the
+  backend with a fake model (no GPU).
+
+## Limits
+
+- One GPU; sessions do not move between GPUs.
+- The observations set the capacity: with 33 ms each, the action turns and the tail rows, 3 robots fit in a period
+  with every chunk on time on this card; a fourth does not.
+- A shared action turn takes at most 4 robots (beyond 4 rows the decode kernels take another numeric path), and its
+  CUDA graph is captured per group of sessions: suited to a handful of robots per GPU.
+- A robot's phase only changes when it has no chunk due. Two robots that end up close keep sharing or waiting until
+  one of them reasons.
+- The period and the budget are server options, the same for every robot.
