@@ -73,7 +73,7 @@ python -m fast_rua_agent.server --model <checkpoint> --drafter <drafter> \
 | Option / variable | Default | |
 |---|---|---|
 | `--max-seq`, `--prefill-chunk` | 16384, 1024 | resident capacity, rows per long-row prefill step |
-| `--draft-vocab`, `--drafter-fp4` | full vocabulary, FP8 | drafter options (output unchanged: decoding is greedy over the target) |
+| `--draft-vocab`, `--drafter-fp4` | full vocabulary, FP8 | drafter options (every token is the target's greedy choice; acceptance moves the cycle boundaries, which can flip near-ties) |
 | `--served-name` | `rua` | the model name the harness asks for |
 | `--no-warm` | off | skip the warm-up request (graph capture then lands on the first real request) |
 | `FRT_AGENT_SINGLE_SEGMENT` | 1 | 0: split the prefill at every capture point |
