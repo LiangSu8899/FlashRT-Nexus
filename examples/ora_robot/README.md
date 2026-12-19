@@ -55,8 +55,12 @@ The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-u
 
 ## Results
 
-Same RTX 5090 host, the official harness, station, tasks and client, seeds 0-4 x 3 tasks (15 episodes). Official:
-the Ora TensorRT-LLM serving stack with the same checkpoints. Latencies are the client's, per request.
+Official: the Ora TensorRT-LLM serving stack with the same checkpoints. Both stacks run behind the official harness,
+station, tasks and client; latencies are the client's, per request.
+
+### RTX 5090
+
+Same host, seeds 0-4 x 3 tasks (15 episodes), real-time simulator clock.
 
 | | Official | FlashRT native + this session | Speedup |
 |---|---|---|---|
@@ -73,3 +77,23 @@ turn mug right side up 0/5 and 2/5. Actions are sampled, so single episodes flip
 
 The speculative re-sent turn hides 42 ms (median) of each reasoning request: the re-sent frame's observe and action
 turn run while the response travels. All 89 re-sent observations in these runs matched their prediction.
+
+### RTX PRO 6000 Blackwell Server Edition
+
+One card on Hugging Face Jobs (600 W, ECC on), both stacks on the same machine, seeds 0-9 x 3 tasks (30 episodes
+each; the official seeds 0-4 ran before and 5-9 after the native run). The container has no GPU graphics, so the
+simulator renders on the CPU and the station runs in lockstep: the latencies are the model's, and the success rates
+are not comparable with the real-time runs above.
+
+| | Official | FlashRT native + this session | Speedup |
+|---|---|---|---|
+| Action request, p50 / p95 | 88.0 / 92.4 ms | **54.7 / 57.4 ms** | **1.61x / 1.61x** |
+| Request with reasoning text, p50 / p90 | 241.5 / 282.9 ms | **145.2 / 169.2 ms** | **1.66x / 1.67x** |
+| All requests, p99 | 258.4 ms | 155.0 ms | 1.67x |
+| First request of an episode (median) | 312 ms | 192 ms | 1.62x |
+| Model time per episode (median) | 11.4 s | 7.0 s | 1.63x |
+| **Task success** | **22 / 30** | **22 / 30** | |
+
+Per task (10 seeds each): count one into opaque box 10/10 and 10/10; in-hand transfer 8/10 and 7/10 (seeds 1 and 9
+fail in both); turn mug right side up 4/10 and 5/10. The speculative re-sent turn hid 47 ms (median) of each reasoning
+request; all 161 re-sent observations matched.
