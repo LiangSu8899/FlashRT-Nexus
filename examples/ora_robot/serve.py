@@ -4,7 +4,7 @@ Same wire protocol, admission, cameras and contract fields as ``scripts/serve_qw
 is FlashRT's ``OraRtx`` (native kernels, CUDA graphs, DFlash 2) and the episode session is
 ``examples/ora_robot/session.py``. Run from an Ora checkout (``ora`` importable) with FlashRT on the path:
 
-  python -m examples.ora_robot.serve --policy .../policy-nvfp4 --drafter .../dflash2-nvfp4 --port 23171 \\
+  python -m examples.ora_robot.serve --policy <Ora-NVFP4> --drafter <Ora-DFlash2-NVFP4> --port 23171 \\
       --camera base_0_rgb=450x600 --camera left_wrist_0_rgb=450x600 --camera right_wrist_0_rgb=450x600
 """
 from __future__ import annotations
