@@ -30,8 +30,8 @@ KV caches indexed by row need no copy: a restore only rewinds the length. Region
 
 ## Admission
 
-1. Longest common prefix of the request keys with the resident keys (image tokens are keyed by the image's hash,
-   so a picture re-sent as another encoding of the same bytes still matches).
+1. Longest common prefix of the request keys with the resident keys (image tokens are keyed by a digest of the
+   image's content: a picture sent again matches; a file rewritten in place with a new picture does not).
 2. Resident sequence is a prefix of the request: append.
 3. Else restore the latest capsule whose key digest matches the request's prefix of that length, free the
    capsules past it, rewind; no capsule: start fresh.
