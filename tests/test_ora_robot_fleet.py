@@ -77,7 +77,7 @@ class FakeModel:
 
     def __init__(self, route):
         self.route, self.active, self.log = route, None, []
-        self.L = SimpleNamespace(is_action=lambda r: r == "action", done="done",
+        self.L = SimpleNamespace(is_action=lambda r: r == "action", done="done", horizon=5,
                                  tok=SimpleNamespace(decode=lambda ids, skip_special_tokens: "x" * len(ids)))
         self.t_base, self.turn_rows, self.gate = 0.05, 1, None
 
@@ -123,6 +123,24 @@ class FakeModel:
         s["acted"] += 1
         self.log.append((s["name"], "act"))
         return SimpleNamespace(tokens=[s["acted"]], actions=[s["name"]], repeat_triggered=False)
+
+    def batch_ok(self, n):
+        return 2 <= n <= 4
+
+    def act_batch(self, sessions, timing=None):
+        timing["action_ms"] = 0.0
+        self.active = None
+        self.log.append(("batch", tuple(s["name"] for s in sessions)))
+        out = []
+        for s in sessions:
+            s["acted"] += 1
+            s["tail"] = False
+            out.append(SimpleNamespace(tokens=[s["acted"]], actions=[s["name"]], repeat_triggered=False))
+        return out
+
+    def act_finish(self):
+        self.active["tail"] = True
+        self.log.append((self.active["name"], "tail"))
 
     def think_begin(self):
         self.active["rounds"] = 0
@@ -257,6 +275,29 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order[i:i + 2], [("b", "observe"), ("b", "act")])
         self.assertLess(i, len(order) - 2)                  # some of a's rounds came after b's request
         self.assertEqual(sum(1 for x in order if x == ("a", "round")), 3)
+
+    async def test_action_turns_waiting_together_share_one_batch(self):
+        a, b = await self.start(lambda s: "action", speculate=False)
+        await self.infer(a, obs(1))
+        await self.infer(b, obs(2))                         # both robots play chunks now (their turns have deadlines)
+        self.b.sched.expect("third", self.b.sched.clock() + 60)   # a loaded server: turns share when they can
+        n = len(self.m.log)
+        self.m.gate = threading.Event()                     # a's observe() blocks until both requests are queued
+        ta = asyncio.create_task(self.infer(a, obs(3)))
+        await asyncio.sleep(0.02)
+        tb = asyncio.create_task(self.infer(b, obs(4)))
+        await asyncio.sleep(0.02)
+        self.m.gate.set()
+        ea, eb = await asyncio.gather(ta, tb)
+        await self.idle()
+        log = self.m.log[n:]
+        self.assertEqual([x[:2] for x in log[:3]], [("a", "observe"), ("b", "observe"), ("batch", ("a", "b"))])
+        self.assertEqual(sorted(log[3:]), [("a", "tail"), ("b", "tail")])
+        self.assertEqual((ea[1].kw["timing"]["shared"], eb[1].kw["timing"]["shared"]), (2.0, 2.0))
+        self.assertEqual((ea[1].kw["actions"], eb[1].kw["actions"]), (["a"], ["b"]))
+        self.assertEqual(self.kinds(ea), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
+        await self.infer(a, obs(5))                         # the tail ran before the session's next turn
+        self.assertTrue(a.slot["tail"])
 
     async def test_close_frees_the_session(self):
         (a,) = await self.start(lambda s: "action", robots=1, speculate=False)

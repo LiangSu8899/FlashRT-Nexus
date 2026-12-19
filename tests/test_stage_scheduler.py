@@ -83,6 +83,21 @@ class StageSchedulerTest(unittest.TestCase):
         self.assertLessEqual(a.finished_at, a.deadline)
         self.assertEqual((t.result, a.result), ("text", "robot"))
 
+    def test_text_turn_is_not_starved_by_a_stream_of_action_turns(self):
+        s, clock, port = make()
+        tr = []
+        s.submit("thinker", text(s, clock, port, "thinker", tr, 4), "observe", TEXT)
+        s.run_next()
+        for i in range(12):                                   # always an action turn ready
+            for r in ("r1", "r2"):
+                if not any(t.session == r for q in s._queues.values() for t in q):
+                    s.submit(r, action(s, clock, port, r, tr), "observe", ACTION, deadline=clock.t + 0.100)
+            s.run_next()
+        rounds = [i for i, x in enumerate(tr) if x == ("thinker", "round")]
+        self.assertGreaterEqual(len(rounds), 3)               # a round at least every text slice (50 ms)
+        acts = [x for x in tr if x[0] in ("r1", "r2")]
+        self.assertGreaterEqual(len(acts), 8)                 # ... between the action turns' units
+
     def test_text_unit_waits_for_an_expected_request_it_would_make_late(self):
         s, clock, port = make(est={"observe": 0.033, "act": 0.017, "long": 0.080})
         tr = []
@@ -218,6 +233,124 @@ class StageSchedulerTest(unittest.TestCase):
         s.expect("b", clock.t + 0.002)
         s.submit("a", gen(), "observe", IDLE)                 # another robot's request would be late: wait
         self.assertFalse(s.run_next())
+
+    # ------------------------------------------------------------------------------------------ shared units
+    def shared(self, s, clock, port, tr):
+        def run(sessions):
+            clock.t += 0.017 + 0.002 * (len(sessions) - 1)
+            tr.append(("shared", tuple(sessions)))
+            return [f"r-{x}" for x in sessions]
+        s.shared["act"] = run
+        s.join_from["act"] = "observe"
+
+        def turn(name):
+            def gen():
+                clock.t += 0.033
+                tr.append((name, "observe"))
+                res = yield Unit("act", share="act")
+                if res is None:
+                    assert port.active == name
+                    clock.t += 0.017
+                    tr.append((name, "act"))
+                    res = "solo"
+                else:
+                    tr.append((name, "got", res))
+                yield Unit("tail", IDLE)
+                assert port.active == name
+                clock.t += 0.004
+                tr.append((name, "tail"))
+                return res
+            return gen()
+        return turn
+
+    def test_turns_at_the_same_shared_unit_run_it_together(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.shared(s, clock, port, tr)
+        ta = s.submit("a", turn("a"), "observe", ACTION, deadline=0.090)
+        tb = s.submit("b", turn("b"), "observe", ACTION, deadline=0.095)
+        s.run_next(); s.run_next()                            # both observes (a's act first would leave b late)
+        n = len(port.log)
+        s.run_next()                                          # the shared unit
+        self.assertEqual(tr[2:], [("shared", ("a", "b")), ("a", "got", "r-a"), ("b", "got", "r-b")])
+        self.assertEqual(len(port.log), n)                    # ... and the turns' next step ran unbound
+        drain(s)
+        self.assertEqual((ta.result, tb.result), ("r-a", "r-b"))
+        self.assertEqual(tr[-2:], [("a", "tail"), ("b", "tail")])
+        self.assertEqual((s.stats["shared"], s.stats["shared_turns"]), (1, 2))
+        self.assertAlmostEqual(s.est["actx2"], 0.019)
+
+    def test_turn_at_a_shared_unit_waits_for_one_that_would_otherwise_be_late(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.shared(s, clock, port, tr)
+        s.submit("a", turn("a"), "observe", ACTION, deadline=0.090)
+        s.run_next()                                          # a's observe: a is at its action unit, t = 0.033
+        s.submit("b", turn("b"), "observe", ACTION, deadline=0.095)
+        # alone: a 0.050, b 0.050 + 0.033 + 0.017 = 0.100 > 0.095 (late); joined: both 0.033 + 0.033 + 0.019 = 0.085
+        s.run_next()
+        self.assertEqual(tr[-1], ("b", "observe"))
+        s.run_next()
+        self.assertEqual(tr[2][0], "shared")
+        self.assertEqual(s.stats["joins"], 1)
+
+    def test_turn_at_a_shared_unit_does_not_wait_when_nobody_would_be_late(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.shared(s, clock, port, tr)
+        s.submit("a", turn("a"), "observe", ACTION, deadline=0.100)
+        s.run_next()
+        s.submit("b", turn("b"), "observe", ACTION, deadline=clock.t + 0.113)
+        s.run_next()
+        self.assertEqual(tr[-1], ("a", "act"))                # a is answered first, b still meets its deadline
+        self.assertEqual(s.stats["joins"], 0)
+
+    def test_loaded_server_shares_whenever_the_waiting_turn_stays_on_time(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.shared(s, clock, port, tr)
+        s.expect("c", 0.085)                                  # a third robot is active
+        s.submit("a", turn("a"), "observe", ACTION, deadline=0.100)
+        s.run_next()
+        s.submit("b", turn("b"), "observe", ACTION, deadline=clock.t + 0.113)   # b would be on time either way
+        s.run_next()
+        self.assertEqual(tr[-1], ("b", "observe"))            # a waits: 0.033 + 0.033 + 0.019 = 0.085 <= 0.100
+        s.run_next()
+        self.assertEqual(tr[2], ("shared", ("a", "b")))
+
+    def test_loaded_server_does_not_make_a_turn_late_to_share(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.shared(s, clock, port, tr)
+        s.expect("c", 0.085)
+        s.submit("a", turn("a"), "observe", ACTION, deadline=0.070)             # 0.085 would be late
+        s.run_next()
+        s.submit("b", turn("b"), "observe", ACTION, deadline=clock.t + 0.113)
+        s.run_next()
+        self.assertEqual(tr[-1], ("a", "act"))
+
+    def test_shared_unit_takes_at_most_max_share_turns(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.shared(s, clock, port, tr)
+        for i in range(6):
+            s.submit(f"s{i}", turn(f"s{i}"), "observe", ACTION, deadline=5.0 + i)
+        for _ in range(6):
+            s.run_next()                                      # six observes (nobody is late: but all are ready)
+        drain(s)
+        groups = [x[1] for x in tr if x[0] == "shared"]
+        self.assertTrue(all(len(g) <= 4 for g in groups))
+        self.assertEqual(sum(len(g) for g in groups) + sum(1 for x in tr if x[1:] == ("act",)), 6)
+
+    def test_failing_shared_unit_fails_its_turns(self):
+        s, clock, port = make()
+        turn = self.shared(s, clock, port, [])
+        s.shared["act"] = lambda sessions: 1 / 0
+        ta = s.submit("a", turn("a"), "observe", ACTION, deadline=0.090)
+        tb = s.submit("b", turn("b"), "observe", ACTION, deadline=0.095)
+        drain(s)
+        self.assertIsInstance(ta.error, ZeroDivisionError)
+        self.assertIsInstance(tb.error, ZeroDivisionError)
 
     def test_error_ends_the_turn_and_is_reported(self):
         s, clock, port = make()
