@@ -37,6 +37,8 @@ def drawn(i, hello, chunks):
     rng = np.random.default_rng(i)
     shapes = [tuple(s) for s in hello["camera_shapes"]]
     state = np.zeros(hello["state_dim"], np.float32)
+    if len(state) == 20:
+        state[[3, 7, 13, 17]] = 1.0            # two end effectors: identity rotations
     frames = []
     for k in range(chunks):
         images = []
@@ -46,7 +48,9 @@ def drawn(i, hello, chunks):
             buf = io.BytesIO()
             Image.fromarray(a).save(buf, "JPEG", quality=85)
             images.append(buf.getvalue())
-        frames.append({"images": images, "state": (state + 0.002 * k).tolist()})
+        x = (state + np.float32(0.002 * k)).astype("<f4")          # the protocol's ndarray encoding
+        frames.append({"images": images,
+                       "state": {"__ndarray__": True, "data": x.tobytes(), "dtype": "<f4", "shape": [len(x)]}})
     return {"prompt": PROMPTS[i % len(PROMPTS)], "shapes": [list(s) for s in shapes], "decode": {}}, frames
 
 
@@ -69,8 +73,6 @@ async def _episode(i, url, head, frames, a, t_zero, rows, period, budget, turn):
     start_prev, seq = None, 0
     async with websockets.connect(url, max_size=None, open_timeout=120, ping_timeout=120) as ws:
         hello = msgpack.unpackb(await ws.recv(), raw=False)
-        if head is None:
-            head, frames = drawn(i, hello, a.chunks)
         sid = uuid.uuid4().hex
         mpk = lambda kind, **p: ws.send(msgpack.packb({"protocol_version": 6, "type": kind, "session_id": sid, **p},
                                                       use_bin_type=True))
@@ -135,7 +137,11 @@ async def main():
     ap.add_argument("--turnaround-ms", type=float, default=12.0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    streams = [load(p) for p in a.obs] or [(None, None)]
+    streams = [load(p) for p in a.obs]
+    if not streams:                            # drawn before the clock starts: drawing would hold the event loop
+        async with websockets.connect(a.url[0], max_size=None, open_timeout=120) as ws:
+            hello = msgpack.unpackb(await ws.recv(), raw=False)
+        streams = [drawn(i, hello, a.chunks) for i in range(a.clients)]
     out, t_zero = {}, time.perf_counter()
     await asyncio.gather(*(robot(i, a.url[i % len(a.url)], *streams[i % len(streams)], a, t_zero, out)
                            for i in range(a.clients)))
