@@ -5,18 +5,29 @@ observation when a chunk starts playing, so its requests arrive on a fixed perio
 (the chunk must be there before the previous one ends). A request-queue server ignores both facts; this scheduler is
 built on them. See docs/robot_fleet.md.
 
-Model. A *turn* is a generator bound to a session (any hashable object, told apart by identity). Each step of the generator runs one *unit* of model work
-(an observation prefill, an action decode, one verify round of a text turn, ...) and yields a `Unit` naming the next
-one; the scheduler decides, between units, which turn runs next and binds the model to that turn's session first
-(`SessionPort.activate`). One worker thread owns the model. The scheduler knows no model, kernel or protocol.
+Model. A *turn* is a generator bound to a session (any hashable object, told apart by identity). Each step of the
+generator runs one *unit* of model work (an observation prefill, an action decode, one verify round of a text turn,
+...) and yields a `Unit` naming the next one; the scheduler decides, between units, which turn runs next and binds
+the model to that turn's session first (`SessionPort.activate`). One worker thread owns the model. The scheduler
+knows no model, kernel or protocol.
 
 Classes.
   ACTION  the turn has a deadline (a robot will run out of actions): earliest deadline first.
   TEXT    someone waits but no chunk is due (a reasoning turn; the robot is already stopped): runs when no ACTION
-          turn is ready, one unit at a time, so an arriving action waits for at most one unit.
+          turn is ready, one unit at a time, so an arriving action waits for at most one unit. It does not starve
+          under a stream of action turns: a TEXT turn that has not run for `text_slice` gets its next unit before
+          them.
   IDLE    nobody waits yet (speculative work): runs when nothing else is ready.
 A TEXT or IDLE unit does not start if it would make an *expected* action request (`expect`: a session's next arrival,
 known from its period) miss a deadline it would otherwise meet (`fits`).
+
+Shared units. A turn may yield `Unit(kind, share=name)`: its next unit can run for several sessions at once (a
+decode step whose weight passes serve one row per session). Turns that wait at the same shared unit run it together
+(`shared[name](sessions) -> results`; each turn is resumed with its result, unbound: it yields another unit for work
+on its own session). When the most urgent turn is at a shared unit and another action turn is one unit short of it
+(`join_from[name]`), the turn waits for the other to catch up and shares the unit if that does not make it late (or
+it is late anyway) and either the other would be late otherwise or the server is loaded (three or more sessions
+active): sharing then buys GPU time; with two robots the first one is simply answered first.
 
 Turns of one session run in submission order; the first one runs with the most urgent class and deadline of the turns
 queued behind it (a request that arrives behind its own speculative turn does not wait for idle time).
@@ -40,9 +51,11 @@ class SessionPort(Protocol):
 
 @dataclass
 class Unit:
-    """Yielded by a turn before each unit after the first: its kind and, when it changes, the turn's class."""
+    """Yielded by a turn before each unit after the first: its kind and, when it changes, the turn's class.
+    share: the unit can run together with other sessions' units of this name (see the module docstring)."""
     kind: str
     klass: int | None = None
+    share: str | None = None
 
 
 class Cancelled(Exception):
@@ -64,6 +77,7 @@ class Turn:
     done: bool = False
     cancelled: bool = False
     started: bool = False
+    share: str | None = None        # the next unit can be shared under this name
     last_run: float = 0.0
     units: list = field(default_factory=list)     # (kind, start, ms)
     finished_at: float | None = None
@@ -75,14 +89,19 @@ class Turn:
 
 class StageScheduler:
     def __init__(self, port: SessionPort, budget_ms: float = 340 / 3, estimates: dict | None = None,
-                 clock: Callable[[], float] = time.perf_counter, margin_ms: float = 4.0, grace_ms: float = 30.0):
+                 clock: Callable[[], float] = time.perf_counter, margin_ms: float = 4.0, grace_ms: float = 30.0,
+                 text_slice_ms: float = 50.0):
         self.port = port
         self.budget = budget_ms / 1e3
         self.margin = margin_ms / 1e3
         self.grace = grace_ms / 1e3
+        self.text_slice = text_slice_ms / 1e3
         self.clock = clock
         self.est = dict(estimates or {})          # unit kind -> seconds (moving estimate of measured durations)
         self.request_kinds: tuple = ()            # the units of one action request (their sum = its service time)
+        self.shared: dict = {}                    # name -> fn(sessions) -> one result per session
+        self.join_from: dict = {}                 # name -> the unit kind right before that shared unit
+        self.max_share = 4
         self._queues: dict = {}                   # session -> its turns in submission order
         self._expect: dict = {}                   # session -> expected arrival of its next action request
         self._seq = itertools.count()
@@ -90,7 +109,8 @@ class StageScheduler:
         self._cv = threading.Condition()
         self._thread: threading.Thread | None = None
         self._stop = False
-        self.stats = dict(units=0, switches=0, deferred=0, busy_s=0.0, switch_s=0.0)
+        self.stats = dict(units=0, switches=0, deferred=0, busy_s=0.0, switch_s=0.0, shared=0, shared_turns=0,
+                          joins=0)
 
     # ---------------------------------------------------------------------------------------------- submission
     def submit(self, session, gen: Generator, kind: str, klass: int = ACTION, deadline: float | None = None,
@@ -176,17 +196,48 @@ class StageScheduler:
             return gone[0], None               # let it undo its work first: its session's next turn waits for it
         act = [(dl, t.seq, t) for t, k, dl in heads if k == ACTION]
         if act:
-            return min(act, key=lambda x: x[:2])[2], None
+            dl, _, t = min(act, key=lambda x: x[:2])
+            txt = [(max(h.last_run, h.arrival), h.seq, h) for h, k, _ in heads if k == TEXT]
+            if txt and min(txt, key=lambda x: x[:2])[0] + self.text_slice <= now:   # a waiting turn's slice is due
+                return self._share(min(txt, key=lambda x: x[:2])[2], None, heads, now), None
+            return self._share(t, dl, heads, now), None
         for klass in (TEXT, IDLE):
             c = [t for t, k, _ in heads if k == klass]
             if c:
                 t = min(c, key=lambda t: (t.last_run, t.seq))      # least recently run
                 if self.fits(self.est.get(t.kind, 0.0), now, exclude=t.session):
-                    return t, None
+                    return self._share(t, None, heads, now), None
                 self.stats["deferred"] += 1
                 due = [a for a in self._expect.values() if a >= now - self.grace]
                 return None, (min(due) + self.grace if due else None)
         return None, None
+
+    def shared_est(self, name: str, n: int) -> float:
+        """Estimated duration of the shared unit `name` for n sessions."""
+        return self.est.get(f"{name}x{n}", self.est.get(name, 0.0) * (1 + 0.13 * (n - 1)))
+
+    def _share(self, t: Turn, deadline, heads, now: float):
+        """t is the turn to run. At a shared unit: the group to run it with (a tuple), or the turn that should catch
+        up first, or t alone."""
+        if t.share is None or t.share not in self.shared:
+            return t
+        ready = [h for h, _, _ in heads if h is not t and h.share == t.share and not h.cancelled]
+        if ready:
+            ready.sort(key=lambda h: (h.klass, h.deadline if h.deadline is not None else h.arrival, h.seq))
+            return (t, *ready[:self.max_share - 1])
+        src = self.join_from.get(t.share)
+        late = [(dl, h.seq, h) for h, k, dl in heads if h is not t and k == ACTION and h.kind == src]
+        if late:
+            dl_b, _, b = min(late, key=lambda x: x[:2])
+            e_k, e_j, e_2 = self.est.get(t.kind, 0.0), self.est.get(b.kind, 0.0), self.shared_est(t.share, 2)
+            joined = now + e_j + e_2                           # b catches up, then both together
+            safe = deadline is None or joined <= deadline - self.margin or now + e_k > deadline
+            b_late = now + e_k + e_j + e_k > dl_b - self.margin        # t first, then b's two units
+            active = len({s for s, q in self._queues.items() if q} | set(self._expect))
+            if safe and (b_late or active >= 3):
+                self.stats["joins"] += 1
+                return b
+        return t
 
     # ---------------------------------------------------------------------------------------------- execution
     def run_next(self) -> bool:
@@ -195,8 +246,36 @@ class StageScheduler:
             turn, _ = self._pick(self.clock())
         if turn is None:
             return False
-        self._run(turn)
+        self._dispatch(turn)
         return True
+
+    def _dispatch(self, item):
+        if isinstance(item, tuple):
+            self._run_shared(item)
+        else:
+            self._run(item)
+
+    def _run_shared(self, turns: tuple):
+        """One shared unit for several turns, then each turn's (unbound) step with its result."""
+        name, t0 = turns[0].share, self.clock()
+        err = results = None
+        try:
+            results = self.shared[name]([t.session for t in turns])
+        except BaseException as e:
+            err = e
+        self._current = None                                   # the shared runner leaves no session bound
+        t1 = self.clock()
+        key = f"{name}x{len(turns)}"
+        with self._cv:
+            old = self.est.get(key)
+            self.est[key] = (t1 - t0) if old is None else 0.8 * old + 0.2 * (t1 - t0)
+            self.stats["shared"] += 1
+            self.stats["shared_turns"] += len(turns)
+            self.stats["busy_s"] += t1 - t0
+        for i, turn in enumerate(turns):
+            turn.started, turn.share = True, None
+            self._step(turn, key, t0, (lambda g, v=results[i]: g.send(v)) if err is None
+                       else (lambda g, e=err: g.throw(e)), timed=False)
 
     def _run(self, turn: Turn):
         t0 = self.clock()
@@ -205,46 +284,53 @@ class StageScheduler:
             self._current = turn.session
             self.stats["switches"] += 1
         t1 = self.clock()
-        kind, nxt = turn.kind, None
-        try:
-            if turn.cancelled:
-                if turn.started:
-                    try:
-                        turn.gen.throw(Cancelled())
-                    except (Cancelled, StopIteration):
-                        pass
-                else:
-                    turn.gen.close()
-                turn.done = True
+        self.stats["switch_s"] += t1 - t0
+        kind = turn.kind
+        if turn.cancelled:
+            if turn.started:
+                self._step(turn, kind, t1, lambda g: g.throw(Cancelled()), cancelled=True)
             else:
-                turn.started = True
-                nxt = next(turn.gen)
+                turn.gen.close()
+                self._step(turn, kind, t1, None, cancelled=True)
+        else:
+            turn.started, turn.share = True, None
+            self._step(turn, kind, t1, next)
+
+    def _step(self, turn: Turn, kind: str, t1: float, advance, cancelled: bool = False, timed: bool = True):
+        """Advance the turn's generator once and book the result (timed: the step is the unit `kind` itself)."""
+        nxt = None
+        try:
+            if advance is not None:
+                nxt = advance(turn.gen)
+            if cancelled:
+                turn.done = True
         except StopIteration as e:
             turn.result, turn.done = e.value, True
+        except Cancelled:
+            turn.done = True
         except BaseException as e:   # the turn failed: its session's later turns still run (the owner decides)
             turn.error, turn.done = e, True
         t2 = self.clock()
         with self._cv:
             turn.last_run = t2
-            if not turn.cancelled:
+            if not cancelled:
                 turn.units.append((kind, t1, (t2 - t1) * 1e3))
-                old = self.est.get(kind)
-                self.est[kind] = (t2 - t1) if old is None else 0.8 * old + 0.2 * (t2 - t1)
+                if timed:                                             # (a shared unit is timed by its runner)
+                    old = self.est.get(kind)
+                    self.est[kind] = (t2 - t1) if old is None else 0.8 * old + 0.2 * (t2 - t1)
+                    self.stats["busy_s"] += t2 - t1
                 self.stats["units"] += 1
-            self.stats["busy_s"] += t2 - t1
-            self.stats["switch_s"] += t1 - t0
+            if not turn.done and not isinstance(nxt, Unit):
+                turn.error, turn.done = TypeError("a turn must yield Unit"), True
             if turn.done:
                 turn.finished_at = t2
                 q = self._queues.get(turn.session)
-                if q and q[0] is turn:
-                    q.pop(0)
-            elif isinstance(nxt, Unit):
-                turn.kind = nxt.kind
+                if q and turn in q:
+                    q.remove(turn)
+            else:
+                turn.kind, turn.share = nxt.kind, nxt.share
                 if nxt.klass is not None:
                     turn.klass = nxt.klass
-            else:
-                turn.error, turn.done, turn.finished_at = TypeError("a turn must yield Unit"), True, t2
-                self._queues[turn.session].remove(turn)
             self._cv.notify_all()
         if turn.done and turn.on_done is not None:
             turn.on_done(turn)
@@ -273,7 +359,7 @@ class StageScheduler:
                     if turn is not None:
                         break
                     self._cv.wait(None if wake is None else max(0.0, wake - now) + 1e-4)
-            self._run(turn)
+            self._dispatch(turn)
 
     def call(self, session, fn: Callable[[], Any], kind: str = "call", klass: int = ACTION) -> Any:
         """Run fn() on the worker, bound to session, in the session's turn order; returns its value (blocking)."""

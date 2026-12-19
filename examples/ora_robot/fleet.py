@@ -11,6 +11,9 @@ reasoning turn at a time -- and the scheduler decides between units which robot'
   * the first chunk of an episode and the chunk after a reasoning turn have no deadline (the robot is waiting): they may
     be held a little so that this robot's requests, which follow the chunk on a fixed period, fall between the other
     robots' (`place_phase`);
+  * action turns that wait at the same time share their weight passes (`OraRtx.act_batch`: one row per robot, the
+    bits of a turn run alone), and a turn waits for another robot's observation to finish when that robot would
+    otherwise be late; each robot's tail rows then run as idle work of its own session;
   * after a reasoning turn the client sends the same frame again for the action: that turn is computed ahead as idle
     work under a capsule, when no other robot's expected request would be late for it. The request then finds it
     done (or in flight: it lends the turn its class); a different observation cancels it and the capsule is restored
@@ -23,6 +26,8 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+
+import numpy as np
 
 from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEvent, BackendRouteEvent,
                                              BackendTaskDoneEvent, BackendTextDeltaEvent, EpisodeContext, Route,
@@ -134,18 +139,34 @@ class OraFleetSession:
         self.physical = 0
         self.waiting = True
 
-    def _debug(self, emit, r, used, nxt, total, reused):
+    def _debug(self, emit, r, used, nxt, total, reused, resident=None, t_base=None):
         m, st = self.m, self.b.sched.stats
         emit(BackendDebugEvent(fields={
             "server.action_inference_ms": total, "server.turn_ms": total,
-            "server.resident_tokens": int(m.preserved_len), "server.physical_tokens": int(self.physical),
+            "server.resident_tokens": int(m.preserved_len if resident is None else resident),
+            "server.physical_tokens": int(self.physical),
             "server.action_tokens": len(r.tokens), "server.vision_reused": reused,
             "server.session_switches": st["switches"], "server.deferred_units": st["deferred"],
+            "server.shared_units": st["shared"], "server.shared_turns": st["shared_turns"],
             "server.speculative_hits": self.stats["spec_hits"], "server.speculative_misses": self.stats["spec_misses"],
             "anti_stall.guard_enabled": True, "anti_stall.guard_position": used[1] + 1,
             "anti_stall.next_guard_position": nxt[1] + 1, "anti_stall.repeat_attempted": r.repeat_triggered,
-            "anti_stall.adaptive_temperature_enabled": True, "anti_stall.base_action_temperature": m.t_base,
+            "anti_stall.adaptive_temperature_enabled": True,
+            "anti_stall.base_action_temperature": m.t_base if t_base is None else t_base,
             "anti_stall.action_temperature": used[0], "anti_stall.next_action_temperature": nxt[0]}))
+
+    @staticmethod
+    def _next_sampling(used, triggered: bool, t_base: float, horizon: int) -> tuple:
+        """The sampling state act_finish() will leave (adaptive temperature, guard slot), for the debug fields."""
+        t = np.float32(used[0])
+        t = min(t + np.float32(0.1), np.float32(1.0)) if triggered else max(t - np.float32(0.1), np.float32(t_base))
+        return float(t), (max(used[1] - 1, 0) if triggered else min(used[1] + 1, horizon - 1))
+
+    def _tail(self):
+        """After a shared action turn: this session's tail rows and adaptive sampling state (idle work)."""
+        self.m.act_finish()
+        return None
+        yield  # pragma: no cover
 
     def _spec(self, obs: StreamingObservation):
         """The turn of the frame the client is about to send again, ahead of it, under a capsule."""
@@ -160,8 +181,14 @@ class OraFleetSession:
                 self.stats["spec_text"] += 1
                 m.restore(cap)
                 return
-            yield Unit("act")
-            r = m.act(timing=tm)
+            res = yield Unit("act", share=self.b.share)
+            if res is None:
+                r = m.act(timing=tm)
+            else:                                  # it ran with other robots' action turns
+                r, tm["action_ms"], _ = res
+                tm["fsq_ms"] = 0.0
+                yield Unit("tail")
+                m.act_finish()
             self.spec = (obs, cap, route, r, tm, used, m.sampling_state(), (time.perf_counter() - t0) * 1e3,
                          m.turn_rows)
         except BaseException:        # cancelled (another frame came) or failed: back to the turn boundary
@@ -207,19 +234,29 @@ class OraFleetSession:
         self.physical += m.turn_rows
         if L.is_action(route):
             emit(BackendRouteEvent(Route.ACTION, route))
+            used, resident, t_base = m.sampling_state(), int(m.preserved_len), m.t_base
             t_obs = time.perf_counter()
-            yield Unit("act")
+            res = yield Unit("act", share=self.b.share)
             t_act = time.perf_counter()
-            used = m.sampling_state()
-            r = m.act(timing=tm)
+            if res is None:
+                r, shared = m.act(timing=tm), 1
+            else:                                  # it ran with other robots' action turns; no session is bound here
+                r, tm["action_ms"], shared = res
+                tm["fsq_ms"] = 0.0
             self.physical += 7
             now = time.perf_counter()
             timing = dict(prepare_ms=0.0, vision_ms=tm["vision_ms"], prefill_ms=tm["prefill_ms"],
                           route_ms=tm["route_ms"], action_ms=tm["action_ms"], decode_ms=tm["fsq_ms"],
                           graph_ms=tm["vision_ms"] + tm["prefill_ms"] + tm["route_ms"] + tm["action_ms"],
-                          queued_ms=(t_act - t_obs) * 1e3, vision_reused=float(reuse), total_ms=(now - t0) * 1e3)
+                          queued_ms=(t_act - t_obs) * 1e3, shared=float(shared), vision_reused=float(reuse),
+                          total_ms=(now - t0) * 1e3)
             emit(BackendActionResult(token_ids=tuple(r.tokens), actions=r.actions, timing=timing))
-            self._debug(emit, r, used, m.sampling_state(), timing["total_ms"], reuse)
+            if res is None:
+                self._debug(emit, r, used, m.sampling_state(), timing["total_ms"], reuse)
+            else:                                  # the tail rows: idle work of this session, before its next turn
+                nxt = self._next_sampling(used, r.repeat_triggered, t_base, L.horizon)
+                self._debug(emit, r, used, nxt, timing["total_ms"], reuse, resident, t_base)
+                self.b.sched.submit(self.slot, self._tail(), "tail", IDLE)
             return "action"
         if route == L.done:
             emit(BackendRouteEvent(Route.TEXT, route))
@@ -258,7 +295,7 @@ class OraFleetBackend:
 
     def __init__(self, model, robots: int = 2, budget_ms: float = 100.0, period_ms: float = 1000 * 5 / 30,
                  phase_hold_ms: float = 60.0, turnaround_ms: float = 12.0, speculate: bool = True,
-                 log_text: bool = True):
+                 batch: bool = True, log_text: bool = True):
         """budget_ms: an action chunk is due this long after its request arrives here (the reference station needs
         it 340/3 ms after the previous chunk started; the observation takes ~12 ms from there to here)."""
         self.m = model
@@ -270,7 +307,13 @@ class OraFleetBackend:
                                     estimates={"observe": 0.034, "act": 0.017, "round": 0.008, "think_end": 0.004})
         self.sched.request_kinds = ("observe", "act")
         self.free = [model.new_session(seed=0) for _ in range(robots)]
+        self.sessions = list(self.free)
         self.robots = robots
+        # action turns of 2..4 robots in shared weight passes
+        self.share = "act" if batch and robots > 1 and getattr(model, "batch_ok", lambda n: False)(2) else None
+        if self.share:
+            self.sched.shared["act"] = self._act_batch
+            self.sched.join_from["act"] = "observe"
         self.sched.start()
 
     @property
@@ -281,6 +324,21 @@ class OraFleetBackend:
     def seed_of(context: EpisodeContext) -> int:
         """The episode's random stream: the client's seed when it gives one (the episode is then reproducible)."""
         return int(context.seed) if context.seed is not None else int.from_bytes(os.urandom(7), "little")
+
+    def _act_batch(self, slots):
+        tm = {}
+        rs = self.m.act_batch(slots, timing=tm)
+        return [(r, tm["action_ms"], len(slots)) for r in rs]
+
+    def capture(self):
+        """The model's CUDA graphs (blocking; on the worker): the single-session programs, then the shared action
+        turn of every group of sessions. Call while no episode is open."""
+        def run():
+            self.m.capture_all()
+            if self.share:
+                self.m.capture_action_batches(self.sessions)
+                self.m.activate(self.free[0])      # the worker's binding stays what the scheduler believes
+        self.on_worker(run)
 
     def on_worker(self, fn):
         """Run fn() on the worker thread (it owns the model), bound to a session; blocking."""

@@ -110,6 +110,7 @@ def main():
     ap.add_argument("--serial-jpeg", action="store_true", help="decode the cameras' JPEGs one after another")
     ap.add_argument("--robots", type=int, default=1, help="concurrent episodes; > 1 (or --fleet): stage scheduler")
     ap.add_argument("--fleet", action="store_true", help="the fleet backend also for one robot")
+    ap.add_argument("--no-batch", action="store_true", help="fleet: action turns never share their weight passes")
     ap.add_argument("--budget-ms", type=float, default=100.0, help="an action chunk is due this long after its request")
     ap.add_argument("--phase-hold-ms", type=float, default=60.0,
                     help="a chunk without a deadline may be held this long to place the robot's phase (0: never)")
@@ -131,7 +132,7 @@ def main():
     cfg = json.loads((a.policy / "ora_config.json").read_text())
     fleet = a.fleet or a.robots > 1
     backend = (OraFleetBackend(model, robots=a.robots, budget_ms=a.budget_ms, phase_hold_ms=a.phase_hold_ms,
-                               speculate=not a.no_speculate) if fleet
+                               speculate=not a.no_speculate, batch=not a.no_batch) if fleet
                else OraFlashRtBackend(model, speculate=not a.no_speculate))
 
     def image_tokens(shape):
@@ -162,7 +163,7 @@ def main():
         if not a.no_graphs:
             loop = asyncio.get_running_loop()
             if fleet:
-                await loop.run_in_executor(None, backend.on_worker, model.capture_all)
+                await loop.run_in_executor(None, backend.capture)
             else:
                 await loop.run_in_executor(backend.ex, model.capture_all)
             await warm(tuple(shapes))
