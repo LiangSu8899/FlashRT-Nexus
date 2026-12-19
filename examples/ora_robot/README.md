@@ -15,6 +15,10 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
   byte for byte.
 - `session.py`: `OraFlashRtBackend`, the episode backend the official server drives. One episode is one resident
   model sequence. Every turn runs on one worker thread that owns the model and its graphs.
+- `fleet.py`: `OraFleetBackend`, the same for several robots at once (`--robots N`): a model session per robot and
+  the stage scheduler of `flashrt_nexus`.
+- `robots.py`: virtual robots that replay observation streams on a chunk-playing robot's clock (a load generator
+  for any Ora streaming server).
 
 ## What the session adds to the model
 
@@ -52,6 +56,29 @@ The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-u
 - `--no-speculate`: no speculative re-sent turn;
 - `--serial-jpeg`: the official one-after-another decode;
 - `--action-temperature`, `--action-top-k`, `--max-context-tokens`.
+
+## Several robots
+
+```bash
+python <FlashRT-Nexus>/examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafter <Ora-DFlash2-NVFP4> --port 23171 \
+  --robots 3
+```
+
+`--robots N` serves N concurrent episodes from the one model (`fleet.py`): a session of episode state per robot, and
+the stage scheduler of `flashrt_nexus` decides between units of work (observe, action tokens, one reasoning round)
+which robot's turn runs next: action requests by deadline, reasoning one round at a time, action turns of several
+robots in shared weight passes. One RTX PRO 6000 Blackwell Server Edition, reference station in real time, median
+action request latency and chunks the station counts late per episode (of 119):
+
+| Robots | This example | Ora SGLang | Ora TensorRT-LLM (a process per robot) |
+|---|---|---|---|
+| 1 | 57 ms, 6 late | 134 ms, 114 late | 90 ms, 6 late |
+| 2 | 58 ms, 5 late | 190 ms, 119 late | 173 ms, 110 late |
+| 3 | 87 ms, 12 late | 245 ms, 119 late | 273 ms, 118 late |
+
+The official session-isolation test passes (every robot's transcript is identical alone and concurrent). Design,
+options, measurements and limits: [`docs/robot_fleet.md`](../../docs/robot_fleet.md). `robots.py` replays observation
+streams on the robots' clock against any Ora streaming server.
 
 ## Results
 

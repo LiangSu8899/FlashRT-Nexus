@@ -1,9 +1,9 @@
 """Deadline scheduling of staged turns over sessions that share one model (reference implementation).
 
-For robot policies served to several robots from one GPU. A robot that plays action chunks sends its next
-observation when a chunk starts playing, so its requests arrive on a fixed period and the answer has a hard budget
-(the chunk must be there before the previous one ends). A request-queue server ignores both facts; this scheduler is
-built on them. See docs/robot_fleet.md.
+For workloads where several stateful sessions share one GPU and some requests have hard deadlines: robot policies
+served to several robots (flashrt_nexus/robot_clock.py, examples/ora_robot/fleet.py, docs/robot_fleet.md). A
+request-queue server sees requests; this scheduler sees units of model work, the deadlines they belong to and the
+requests that are about to arrive.
 
 Model. A *turn* is a generator bound to a session (any hashable object, told apart by identity). Each step of the
 generator runs one *unit* of model work (an observation prefill, an action decode, one verify round of a text turn,
@@ -38,7 +38,7 @@ import itertools
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Generator, Iterable, Protocol
+from typing import Any, Callable, Generator, Protocol
 
 ACTION, TEXT, IDLE = 0, 1, 2
 
@@ -374,42 +374,3 @@ class StageScheduler:
         if t.error is not None:
             raise t.error
         return t.result
-
-
-# -------------------------------------------------------------------------------------------------- robot timing
-def next_arrival(prev_arrival: float, delivered: float, period: float, turnaround: float) -> float:
-    """When a chunk-playing robot's next observation arrives. It is captured when the chunk just delivered starts
-    playing and reaches the server `turnaround` later (render, encode, transport). The chunk joins one period after
-    the previous one started, so the requests keep their period; a chunk that comes after that boundary (the robot
-    waited) starts on arrival."""
-    return max(prev_arrival + period, delivered + turnaround)
-
-
-def place_phase(now: float, others: Iterable[float], period: float, service: float, max_hold: float,
-                step: float = 0.002) -> float:
-    """How long to hold a chunk that has no deadline (an episode's first chunk, the chunk after a reasoning turn).
-
-    The robot sends its next observation when this chunk arrives and one every `period` from then on, so the delivery
-    time sets its phase for good. `others`: the other robots' expected arrivals. Two robots whose arrivals are closer
-    than `service` (on the period's circle) make one of them wait every period; the hold in [0, max_hold] with the
-    least such overlap is returned (the smallest one among equals)."""
-    others = list(others)
-    if not others or max_hold <= 0:
-        return 0.0
-
-    def overlap(t):
-        cost = 0.0
-        for a in others:
-            d = (t - a) % period
-            d = min(d, period - d)
-            cost += max(0.0, service - d)
-        return cost
-
-    best, best_cost = 0.0, overlap(now)
-    k = 1
-    while k * step <= max_hold + 1e-9:
-        c = overlap(now + k * step)
-        if c < best_cost - 1e-6:
-            best, best_cost = k * step, c
-        k += 1
-    return best
