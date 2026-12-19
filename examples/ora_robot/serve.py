@@ -31,9 +31,12 @@ from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
 from flash_rt.models.ora.program_rtx import OraRtx  # noqa: E402
 
 if __package__:
+    from .fleet import OraFleetBackend  # noqa: E402
     from .session import OraFlashRtBackend  # noqa: E402
 else:   # run as a file
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # flashrt_nexus
+    from fleet import OraFleetBackend  # noqa: E402
     from session import OraFlashRtBackend  # noqa: E402
 
 EMBODIMENT = "xdof_bimanual_chunk_rel_eef_rot6d_measured_anchor"
@@ -105,6 +108,11 @@ def main():
     ap.add_argument("--no-graphs", action="store_true")
     ap.add_argument("--no-speculate", action="store_true", help="no speculative turn for the re-sent frame")
     ap.add_argument("--serial-jpeg", action="store_true", help="decode the cameras' JPEGs one after another")
+    ap.add_argument("--robots", type=int, default=1, help="concurrent episodes; > 1 (or --fleet): stage scheduler")
+    ap.add_argument("--fleet", action="store_true", help="the fleet backend also for one robot")
+    ap.add_argument("--budget-ms", type=float, default=100.0, help="an action chunk is due this long after its request")
+    ap.add_argument("--phase-hold-ms", type=float, default=60.0,
+                    help="a chunk without a deadline may be held this long to place the robot's phase (0: never)")
     a = ap.parse_args()
     cams = a.camera or [f"{k}=450x600" for k in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")]
     keys, shapes = [], []
@@ -121,7 +129,9 @@ def main():
     robot = get_robot_config(a.embodiment_id)
     norm_stats = NormStatsRegistry.from_json(str(a.policy / "norm_stats.json")).get(a.embodiment_id)
     cfg = json.loads((a.policy / "ora_config.json").read_text())
-    backend = OraFlashRtBackend(model, speculate=not a.no_speculate)
+    fleet = a.fleet or a.robots > 1
+    backend = (OraFleetBackend(model, robots=a.robots, budget_ms=a.budget_ms, phase_hold_ms=a.phase_hold_ms) if fleet
+               else OraFlashRtBackend(model, speculate=not a.no_speculate))
 
     def image_tokens(shape):
         h, w = smart_resize(shape[0], shape[1], model.L.patch * model.L.merge)
@@ -143,11 +153,17 @@ def main():
             action_start_offset_steps=int(cfg["trained_action_start_offset_steps"]),
             max_context_tokens=a.max_context_tokens, host=a.host, port=a.port, max_image_tokens=a.max_image_tokens),
         image_tokens=image_tokens, warm_cameras=warm)
+    if fleet:
+        server._session_slot = asyncio.BoundedSemaphore(a.robots)   # the official server admits one episode
 
     async def serve():
         await warm(tuple(shapes))                       # eager pass: every kernel loaded, then capture the graphs
         if not a.no_graphs:
-            await asyncio.get_running_loop().run_in_executor(backend.ex, model.capture_all)
+            loop = asyncio.get_running_loop()
+            if fleet:
+                await loop.run_in_executor(None, backend.on_worker, model.capture_all)
+            else:
+                await loop.run_in_executor(backend.ex, model.capture_all)
             await warm(tuple(shapes))
         print(f"ORA_NATIVE_READY load+warm {time.perf_counter() - t0:.1f} s, "
               f"allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB", flush=True)
