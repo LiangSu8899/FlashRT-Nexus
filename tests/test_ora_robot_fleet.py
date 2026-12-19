@@ -1,0 +1,270 @@
+"""The Ora fleet backend (examples/ora_robot/fleet.py) with a fake model: sessions, turn order, speculation.
+No Ora, checkpoints or GPU."""
+import asyncio
+import enum
+import importlib.util
+import sys
+import threading
+import types
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+class Route(enum.Enum):
+    ACTION = "action"
+    TEXT = "text"
+
+
+@dataclass
+class Ev:
+    kind: str
+    args: tuple
+    kw: dict
+
+    @property
+    def route(self):
+        return self.args[0]
+
+
+def _event(kind):
+    return type(kind, (Ev,), {"__init__": lambda self, *a, **k: Ev.__init__(self, kind, a, k)})
+
+
+def load():
+    stub = types.ModuleType("ora.inference.streaming.backend")
+    for k in ("BackendActionResult", "BackendDebugEvent", "BackendRouteEvent", "BackendTaskDoneEvent",
+              "BackendTextDeltaEvent"):
+        setattr(stub, k, _event(k))
+    stub.Route, stub.EpisodeContext, stub.StreamingChat, stub.StreamingObservation = Route, Mock, Mock, Mock
+    mods = {"ora": Mock(), "ora.inference": Mock(), "ora.inference.streaming": Mock(),
+            "ora.inference.streaming.backend": stub}
+    with patch.dict(sys.modules, mods):
+        out = []
+        for name in ("session", "fleet"):
+            spec = importlib.util.spec_from_file_location(name, ROOT / "examples" / "ora_robot" / f"{name}.py")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            out.append(mod)
+        del sys.modules["session"], sys.modules["fleet"]
+    return out[1]
+
+
+fleet = load()
+
+
+def obs(v):
+    return SimpleNamespace(images=(np.array([v]),), state=np.array([v]), action_top_k=None, action_temperature=None,
+                           text_temperature=None)
+
+
+class Slot(dict):
+    """A session's state; sessions are told apart by identity."""
+    __hash__ = object.__hash__
+    __eq__ = object.__eq__
+
+
+class FakeModel:
+    """Sessions are dicts; the live state is the active session's. route(session, call) decides each observe()."""
+
+    def __init__(self, route):
+        self.route, self.active, self.log = route, None, []
+        self.L = SimpleNamespace(is_action=lambda r: r == "action", done="done",
+                                 tok=SimpleNamespace(decode=lambda ids, skip_special_tokens: "x" * len(ids)))
+        self.t_base, self.turn_rows, self.gate = 0.05, 1, None
+
+    def new_session(self, seed=None):
+        return Slot(observed=0, acted=0, rounds=0, name=None, rng=seed)
+
+    def activate(self, s):
+        self.active = s
+
+    def reset_session(self, seed=None):
+        self.active.update(observed=0, acted=0, rounds=0, rng=seed)
+
+    opening = property(lambda self: self.active["observed"] == 0)
+    preserved_len = property(lambda self: self.active["observed"])
+
+    def set_action_sampling(self, t, k):
+        pass
+
+    def sampling_state(self):
+        return (0.05, 0)
+
+    def capsule(self):
+        return dict(self.active)
+
+    def restore(self, cap):
+        name = self.active["name"]
+        self.active.clear()
+        self.active.update(cap, name=name)
+        self.log.append((name, "restore"))
+
+    def observe(self, images, state, prompt=None, timing=None, reuse_vision=False):
+        s = self.active
+        if self.gate is not None:
+            self.gate.wait(5)
+        timing.update(vision_ms=0, prefill_ms=0, route_ms=0)
+        s["observed"] += 1
+        self.log.append((s["name"], "observe", int(images[0][0])))
+        return self.route(s)
+
+    def act(self, timing):
+        s = self.active
+        timing.update(action_ms=0, fsq_ms=0)
+        s["acted"] += 1
+        self.log.append((s["name"], "act"))
+        return SimpleNamespace(tokens=[s["acted"]], actions=[s["name"]], repeat_triggered=False)
+
+    def think_begin(self):
+        self.active["rounds"] = 0
+
+    def think_done(self):
+        return self.active["rounds"] >= 3
+
+    def think_round(self):
+        s = self.active
+        s["rounds"] += 1
+        self.log.append((s["name"], "round"))
+        return [7]
+
+    def think_end(self, timing):
+        return SimpleNamespace(tokens=[7, 7, 7], route="text")
+
+    def finish_done(self):
+        pass
+
+
+class FleetTest(unittest.IsolatedAsyncioTestCase):
+    async def start(self, route, robots=2, **kw):
+        self.m = FakeModel(route)
+        self.b = fleet.OraFleetBackend(self.m, robots=robots, phase_hold_ms=0, log_text=False, **kw)
+        self.addCleanup(self.b.sched.stop)
+        out = []
+        for name in "ab"[:robots]:
+            s = await self.b.open_session(SimpleNamespace(prompt="task", seed=1))
+            s.slot["name"] = name
+            out.append(s)
+        return out
+
+    @staticmethod
+    async def infer(session, o):
+        return [e async for e in session.infer(o)]
+
+    @staticmethod
+    def kinds(events):
+        return [e.kind for e in events]
+
+    async def idle(self):
+        for _ in range(200):
+            await asyncio.sleep(0.005)
+            with self.b.sched._cv:
+                if not any(self.b.sched._queues.values()):
+                    return
+
+    async def test_two_robots_keep_their_own_state(self):
+        a, b = await self.start(lambda s: "action", speculate=False)
+        ea, eb = await asyncio.gather(self.infer(a, obs(1)), self.infer(b, obs(2)))
+        await self.infer(a, obs(3))
+        self.assertEqual(self.kinds(ea), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
+        self.assertEqual(ea[1].kw["actions"], ["a"])
+        self.assertEqual(eb[1].kw["actions"], ["b"])
+        self.assertEqual((a.slot["acted"], b.slot["acted"]), (2, 1))
+
+    async def test_reasoning_turn_then_predicted_frame_is_served_from_the_speculative_turn(self):
+        (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1)
+        e = await self.infer(a, obs(1))
+        self.assertEqual(self.kinds(e), ["BackendRouteEvent"] + ["BackendTextDeltaEvent"] * 3)
+        await self.idle()                                   # the speculative turn ran
+        n = len(self.m.log)
+        e = await self.infer(a, obs(1))
+        self.assertEqual(self.kinds(e), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
+        self.assertEqual(e[1].kw["timing"]["speculative"], 1.0)
+        self.assertEqual(len(self.m.log), n)                # nothing ran for the request
+        self.assertEqual(a.stats["spec_hits"], 1)
+
+    async def test_another_frame_restores_the_capsule_and_recomputes(self):
+        (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1)
+        await self.infer(a, obs(1))
+        await self.idle()
+        e = await self.infer(a, obs(2))
+        self.assertEqual(self.m.log[-3:], [("a", "restore"), ("a", "observe", 2), ("a", "act")])
+        self.assertEqual((a.slot["observed"], a.slot["acted"]), (2, 1))
+        self.assertNotIn("speculative", e[1].kw["timing"])
+        self.assertEqual(a.stats["spec_misses"], 1)
+
+    async def test_another_frame_cancels_a_speculative_turn_in_flight(self):
+        (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1)
+        await self.infer(a, obs(1))
+        self.m.gate = threading.Event()                     # the speculative observe() blocks
+        for _ in range(200):
+            await asyncio.sleep(0.005)
+            if a.spec_turn is not None and a.spec_turn.started:
+                break
+        task = asyncio.create_task(self.infer(a, obs(2)))
+        await asyncio.sleep(0.02)
+        self.m.gate.set()
+        e = await task
+        self.assertEqual(a.stats["spec_cancelled"], 1)
+        self.assertEqual([x[1:] for x in self.m.log[-4:]], [("observe", 1), ("restore",), ("observe", 2), ("act",)])
+        self.assertEqual(e[1].kw["actions"], ["a"])
+
+    async def test_predicted_frame_arriving_during_the_speculative_turn_waits_for_it(self):
+        (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1)
+        await self.infer(a, obs(1))
+        self.m.gate = threading.Event()
+        for _ in range(200):
+            await asyncio.sleep(0.005)
+            if a.spec_turn is not None and a.spec_turn.started:
+                break
+        task = asyncio.create_task(self.infer(a, obs(1)))
+        await asyncio.sleep(0.02)
+        self.m.gate.set()
+        e = await task
+        self.assertEqual(e[1].kw["timing"]["speculative"], 1.0)
+        self.assertEqual(sum(1 for x in self.m.log if x[1] == "observe"), 2)   # the turn was computed once
+
+    async def test_reset_discards_the_prediction(self):
+        (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1)
+        await self.infer(a, obs(1))
+        await self.idle()
+        await a.reset()
+        self.assertIsNone(a.spec)
+        e = await self.infer(a, obs(1))                     # a new episode: its opening turn, not the old action
+        self.assertEqual(self.kinds(e)[0], "BackendRouteEvent")
+        self.assertEqual(e[0].route, Route.TEXT)
+
+    async def test_action_request_runs_between_another_robots_reasoning_rounds(self):
+        a, b = await self.start(lambda s: "text" if s["name"] == "a" else "action", speculate=False)
+        await self.infer(b, obs(9))                         # b is playing chunks now (not waiting)
+        self.m.gate = threading.Event()
+        ta = asyncio.create_task(self.infer(a, obs(1)))     # blocks in its observe()
+        await asyncio.sleep(0.02)
+        tb = asyncio.create_task(self.infer(b, obs(2)))     # an action request with a deadline
+        await asyncio.sleep(0.02)
+        self.m.gate.set()
+        await asyncio.gather(ta, tb)
+        order = [x[:2] for x in self.m.log[1:] if x[1] != "restore"]
+        i = order.index(("b", "observe"), 1)
+        self.assertEqual(order[i:i + 2], [("b", "observe"), ("b", "act")])
+        self.assertLess(i, len(order) - 2)                  # some of a's rounds came after b's request
+        self.assertEqual(sum(1 for x in order if x == ("a", "round")), 3)
+
+    async def test_close_frees_the_session(self):
+        (a,) = await self.start(lambda s: "action", robots=1, speculate=False)
+        with self.assertRaises(RuntimeError):
+            await self.b.open_session(SimpleNamespace(prompt="t", seed=1))
+        await a.close()
+        await self.b.open_session(SimpleNamespace(prompt="t", seed=1))
+
+
+if __name__ == "__main__":
+    unittest.main()

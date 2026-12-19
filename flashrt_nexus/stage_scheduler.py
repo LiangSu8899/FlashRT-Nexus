@@ -5,7 +5,7 @@ observation when a chunk starts playing, so its requests arrive on a fixed perio
 (the chunk must be there before the previous one ends). A request-queue server ignores both facts; this scheduler is
 built on them. See docs/robot_fleet.md.
 
-Model. A *turn* is a generator bound to a session. Each step of the generator runs one *unit* of model work
+Model. A *turn* is a generator bound to a session (any hashable object, told apart by identity). Each step of the generator runs one *unit* of model work
 (an observation prefill, an action decode, one verify round of a text turn, ...) and yields a `Unit` naming the next
 one; the scheduler decides, between units, which turn runs next and binds the model to that turn's session first
 (`SessionPort.activate`). One worker thread owns the model. The scheduler knows no model, kernel or protocol.
@@ -18,7 +18,8 @@ Classes.
 A TEXT or IDLE unit does not start if it would make an *expected* action request (`expect`: a session's next arrival,
 known from its period) miss a deadline it would otherwise meet (`fits`).
 
-Turns of one session run in submission order.
+Turns of one session run in submission order; the first one runs with the most urgent class and deadline of the turns
+queued behind it (a request that arrives behind its own speculative turn does not wait for idle time).
 """
 from __future__ import annotations
 
@@ -124,6 +125,11 @@ class StageScheduler:
         with self._cv:
             return [at for s, at in self._expect.items() if s is not exclude]
 
+    def finished(self, turn: Turn) -> bool:
+        """The turn's last unit has run (its result is set)."""
+        with self._cv:
+            return turn.finished_at is not None
+
     def forget(self, session):
         """The session is gone: its expectation and (finished) queue are dropped."""
         with self._cv:
@@ -136,11 +142,12 @@ class StageScheduler:
         """Estimated model time of one action request."""
         return sum(self.est.get(k, 0.0) for k in self.request_kinds)
 
-    def fits(self, length: float, now: float) -> bool:
+    def fits(self, length: float, now: float, exclude=None) -> bool:
         """May a unit of `length` start now? Not if an expected action request that would meet its deadline without
-        the unit misses it with the unit (the expected requests are served in arrival order, one after another)."""
+        the unit misses it with the unit (the expected requests are served in arrival order, one after another).
+        exclude: a session whose own expected request does not count (the unit is that request's work)."""
         t0, t1, s = now, now + length, self.service()
-        for at in sorted(self._expect.values()):
+        for at in sorted(a for k, a in self._expect.items() if k is not exclude):
             if at < now - self.grace:
                 continue                       # it did not come: the robot stopped or the prediction was wrong
             a = max(at, now)                   # overdue: any moment now
@@ -151,22 +158,30 @@ class StageScheduler:
         return True
 
     def _heads(self) -> list:
-        return [q[0] for q in self._queues.values() if q]
+        """(turn, class, deadline) of every session's first turn. Turns of a session run in order, so the first one
+        takes the most urgent class and the earliest deadline of the turns queued behind it."""
+        out = []
+        for q in self._queues.values():
+            if q:
+                klass = min(t.klass for t in q)
+                dl = [t.deadline if t.deadline is not None else t.arrival for t in q if t.klass == ACTION]
+                out.append((q[0], klass, min(dl) if dl else None))
+        return out
 
     def _pick(self, now: float):
         """(turn, None) to run, or (None, wake-up time or None) when nothing may run now."""
         heads = self._heads()
-        gone = [t for t in heads if t.cancelled]
+        gone = [t for t, _, _ in heads if t.cancelled]
         if gone:
             return gone[0], None               # let it undo its work first: its session's next turn waits for it
-        act = [t for t in heads if t.klass == ACTION]
+        act = [(dl, t.seq, t) for t, k, dl in heads if k == ACTION]
         if act:
-            return min(act, key=lambda t: (t.deadline if t.deadline is not None else t.arrival, t.seq)), None
+            return min(act, key=lambda x: x[:2])[2], None
         for klass in (TEXT, IDLE):
-            c = [t for t in heads if t.klass == klass]
+            c = [t for t, k, _ in heads if k == klass]
             if c:
                 t = min(c, key=lambda t: (t.last_run, t.seq))      # least recently run
-                if self.fits(self.est.get(t.kind, 0.0), now):
+                if self.fits(self.est.get(t.kind, 0.0), now, exclude=t.session):
                     return t, None
                 self.stats["deferred"] += 1
                 due = [a for a in self._expect.values() if a >= now - self.grace]
