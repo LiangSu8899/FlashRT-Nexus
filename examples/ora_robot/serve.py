@@ -2,10 +2,11 @@
 
 Same wire protocol, admission, cameras and contract fields as ``scripts/serve_qwen35_trt_streaming.py``; the model
 is FlashRT's ``OraRtx`` (native kernels, CUDA graphs, DFlash 2) and the episode session is
-``examples/ora_robot/session.py``. Run from an Ora checkout (``ora`` importable) with FlashRT on the path:
+``examples/ora_robot/session.py``. Run from an Ora checkout (``ora`` importable) with FlashRT on the path, as a file
+(the TensorRT-LLM wheel of the official environment installs a top-level ``examples`` package) or as a module:
 
-  python -m examples.ora_robot.serve --policy <Ora-NVFP4> --drafter <Ora-DFlash2-NVFP4> --port 23171 \\
-      --camera base_0_rgb=450x600 --camera left_wrist_0_rgb=450x600 --camera right_wrist_0_rgb=450x600
+  python <FlashRT-Nexus>/examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafter <Ora-DFlash2-NVFP4> \\
+      --port 23171 --camera base_0_rgb=450x600 --camera left_wrist_0_rgb=450x600 --camera right_wrist_0_rgb=450x600
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -28,7 +30,11 @@ from ora.inference.streaming.startup_warmup import DEFAULT_WARMUP_PROMPT, warm_u
 from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
 from flash_rt.models.ora.program_rtx import OraRtx  # noqa: E402
 
-from .session import OraFlashRtBackend  # noqa: E402
+if __package__:
+    from .session import OraFlashRtBackend  # noqa: E402
+else:   # run as a file
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from session import OraFlashRtBackend  # noqa: E402
 
 EMBODIMENT = "xdof_bimanual_chunk_rel_eef_rot6d_measured_anchor"
 

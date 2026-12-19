@@ -37,12 +37,15 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
 
 ## Run
 
-From the Ora checkout, with FlashRT and this repository on `PYTHONPATH`:
+From the Ora checkout, with FlashRT on `PYTHONPATH`:
 
 ```bash
-python -m examples.ora_robot.serve --policy <Ora-NVFP4> --drafter <Ora-DFlash2-NVFP4> --port 23171 \
+python <FlashRT-Nexus>/examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafter <Ora-DFlash2-NVFP4> --port 23171 \
   --camera base_0_rgb=450x600 --camera left_wrist_0_rgb=450x600 --camera right_wrist_0_rgb=450x600
 ```
+
+(`python -m examples.ora_robot.serve` works too where no other `examples` package is installed; the TensorRT-LLM
+wheel of the official environment installs one.)
 
 The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-up turns have run. Options:
 - `--no-graphs`: eager turns;
@@ -52,16 +55,21 @@ The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-u
 
 ## Results
 
-Official harness, tasks and client on one RTX 5090, with the simulation station on the same card. Seeds 0-1,
-6 episodes:
+Same RTX 5090 host, the official harness, station, tasks and client, seeds 0-4 x 3 tasks (15 episodes). Official:
+the Ora TensorRT-LLM serving stack with the same checkpoints. Latencies are the client's, per request.
 
-| | Official runtime (TensorRT-LLM) | FlashRT native + this session |
-|---|---|---|
-| Model latency per request p50 / p95 | 95.6 / 102.8 ms | **52.1 / 55.9 ms** |
-| p99 / max | 262.3 / 322.2 ms | 146.5 / 249.3 ms |
-| First request | 296 ms | 170 ms |
-| Chunk underflows (reasoning turns) | 37 (37) | 26 (34) |
-| Success | 5/6 | 5/6 |
+| | Official | FlashRT native + this session | Speedup |
+|---|---|---|---|
+| Action request, p50 / p95 | 95.1 / 100.6 ms | **51.2 / 54.6 ms** | **1.86x / 1.84x** |
+| Request with reasoning text, p50 / p90 | 250.2 / 281.6 ms | **132.0 / 162.0 ms** | **1.90x / 1.74x** |
+| All requests, p99 / max | 270.1 / 311.7 ms | 144.1 / 182.3 ms | 1.87x / 1.71x |
+| First request of an episode (median) | 304 ms | 171 ms | 1.78x |
+| Model time per episode (median) | 12.2 s | 6.7 s | 1.83x |
+| Action chunks that arrived late (underflows) | 86 | 71 | |
+| **Task success** | **9 / 15** | **11 / 15** | |
 
-The speculative re-sent turn hides about 45 ms of each reasoning request: the re-sent frame's observe and action
-turn run while the response travels. Over 15 episodes, all 82 re-sent observations matched their prediction.
+Per task (5 seeds each): count one into opaque box 5/5 and 5/5; in-hand transfer 4/5 and 4/5 (the same seed fails);
+turn mug right side up 0/5 and 2/5. Actions are sampled, so single episodes flip between runs.
+
+The speculative re-sent turn hides 42 ms (median) of each reasoning request: the re-sent frame's observe and action
+turn run while the response travels. All 89 re-sent observations in these runs matched their prediction.
