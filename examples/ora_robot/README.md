@@ -41,10 +41,11 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
 
 ## Prerequisites
 
-- FlashRT with `libflashrt_hybrid_sm120.so` built for SM 12.0 (FlashRT `docs/ora_rtx_sm120.md`), or with
-  `libflashrt_hybrid_sm80.so` on an A100 / A800 (FlashRT `docs/ora_rtx_sm80.md`); `provider.ora_model` picks the
-  program by the card.
-- The `Amazon-FAR/Ora-NVFP4` policy and `Amazon-FAR/Ora-DFlash2-NVFP4` drafter.
+- FlashRT with `libflashrt_hybrid_sm120.so` built for SM 12.0 (FlashRT `docs/ora_rtx_sm120.md`), with
+  `libflashrt_hybrid_sm90.so` on an H100 / H200 (`docs/ora_rtx_sm90.md`), or with `libflashrt_hybrid_sm80.so` on an
+  A100 / A800 (`docs/ora_rtx_sm80.md`); `provider.ora_model` picks the program by the card.
+- The `Amazon-FAR/Ora-NVFP4` policy and `Amazon-FAR/Ora-DFlash2-NVFP4` drafter; on an H100 / H200 also the
+  `Amazon-FAR/Ora-FP8` and `Amazon-FAR/Ora-DFlash2-FP8` pair of the official Hopper stacks.
 - An Ora checkout (the `ora` package: the official server, protocol and harness).
 
 ## Run
@@ -157,3 +158,23 @@ are not comparable with the real-time runs above.
 Per task (10 seeds each): count one into opaque box 10/10 and 10/10; in-hand transfer 8/10 and 7/10 (seeds 1 and 9
 fail in both); turn mug right side up 4/10 and 5/10. The speculative re-sent turn hid 47 ms (median) of each reasoning
 request; all 161 re-sent observations matched.
+
+### H100
+
+One H100 80 GB, FlashRT's SM 9.0 path (FlashRT `docs/ora_rtx_sm90.md`) and the official TensorRT-LLM server on the
+same machine with the same FP8 checkpoints (`Ora-FP8`, `Ora-DFlash2-FP8`); the station in real time with GPU
+rendering, seeds 0-4 x 3 tasks (15 episodes).
+
+| | Official | FlashRT native + this session | Speedup |
+|---|---|---|---|
+| Action request, p50 / p95 | 104.9 / 109.5 ms | **58.5 / 65.3 ms** | **1.79x / 1.68x** |
+| Request with reasoning text, p50 / p90 | 253.1 / 281.7 ms | **148.3 / 172.6 ms** | **1.71x / 1.63x** |
+| First request of an episode (median) | 288 ms | 176 ms | 1.64x |
+| Model time per episode (median) | 13.6 s | 7.6 s | 1.79x |
+| Action chunks that arrived late (underflows) | 1647 | 82 | |
+| **Task success** | **11 / 15** | **11 / 15** | |
+
+Per task (5 seeds each): count one into opaque box 5/5 and 5/5; in-hand transfer 3/5 and 5/5; turn mug right side up
+3/5 and 1/5. The official answer (105 ms) is later than the station's 101 ms, so nearly every chunk of it arrives
+late. With the mixed NVFP4 pair the native path solves 12 / 15 at 61.1 / 66.5 ms. Several robots on this card:
+[`docs/fleet_admission.md`](../../docs/fleet_admission.md).

@@ -115,7 +115,12 @@ def main():
     ap.add_argument("--budget-ms", type=float, default=100.0, help="an action chunk is due this long after its request")
     ap.add_argument("--phase-hold-ms", type=float, default=60.0,
                     help="a chunk without a deadline may be held this long to place the robot's phase (0: never)")
+    ap.add_argument("--latency-trace", type=Path, default=None,
+                    help="the official server's per-stage timestamps (JSON lines), as its own launcher writes them")
     a = ap.parse_args()
+    if a.latency_trace is not None:
+        from ora.inference.streaming.latency import configure_latency_trace
+        configure_latency_trace(a.latency_trace)
     cams = a.camera or [f"{k}=450x600" for k in ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")]
     keys, shapes = [], []
     for c in cams:

@@ -43,6 +43,20 @@ refused at the door. Admission stops at two because it does not count on robots 
 three requests are 1.02 of the period. They do share, and three run 99 % on time in these tests (91 to 94 % with real
 stations, measured earlier); `--load-max 1.05` lets the third in for whoever accepts that.
 
+**One H100** (FlashRT's SM 9.0 path, 47 ms per request, with the FP8 checkpoints the official stacks serve on
+Hopper; the same robots, 100 chunks each, two rounds):
+
+| Robots | Nexus fleet + FlashRT native: one server | Official TensorRT-LLM: a server process per robot | Official SGLang: one engine |
+|---|---|---|---|
+| 1 | **59 ms, 99 % on time**, 0 stalls | 107 ms, 1 - 2 %, 0 stalls | 121 - 124 ms, 1 - 2 %, 0 - 1 stalls |
+| 2 | **60 - 64 ms, 99 %**, 1 stall | 215 - 218 ms, 1 %, 174 - 184 stalls | 175 - 177 ms, 1 %, 93 - 94 stalls |
+| 3 | 63 - 95 ms, 71 - 99 %, 1 stall | no third process (31.5 GB each) | 222 - 226 ms, 0.5 %, 269 - 278 stalls |
+| 4 | 120 - 122 ms, 46 %, 101 - 105 stalls | | 275 - 278 ms, 0.3 %, 377 stalls |
+
+On this card the official answers are later than the station's 101 ms with one robot. With admission: four robots on
+the station's clock ask, two are placed and run 100 % on time at 47 ms (a third would be 0.90 of the period,
+unshared); four at half rate are placed together and run 100 % on time.
+
 What is different, side by side:
 
 | | Official TensorRT-LLM | Official SGLang | Nexus fleet |
@@ -52,6 +66,7 @@ What is different, side by side:
 | Robots with different clocks on one card | the server does not know their clocks | the server does not know their clocks | each is admitted on its own clock |
 | Several cards | robots dealt to the processes | robots dealt to the engines | placed on the card where they fit (`spread` / `pack`) |
 | A100 / A800 | not supported | not supported | supported (FlashRT's SM 8.0 path) |
+| H100 / H200 | supported (FP8 checkpoints) | supported (FP8 checkpoints) | supported (FlashRT's SM 9.0 path; FP8 or mixed checkpoints) |
 
 **Eight A800s** (Ora on FlashRT's SM 8.0 path, 97 ms per request; drawn-frame robots, 40 - 60 chunks each). The
 official stack does not run on these cards (it lists Hopper and Blackwell), so the comparison is the same serving
