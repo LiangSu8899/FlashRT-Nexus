@@ -510,13 +510,15 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         s = m.new_session()
         s["name"] = "a"
         m.activate(s)
-        gen = fleet.OraProvider(m, 1).turn(SimpleNamespace(unit=lambda name, klass=None: Unit(name, klass)),
+        gen = fleet.OraProvider(m, 1).turn(SimpleNamespace(unit=lambda name, klass=None: Unit(name, klass),
+                                                           answered=lambda: order.append("answer marked")),
                                            fleet.OraClient("task"), (np.array([1]),), np.array([1]),
                                            lambda kind, **f: order.append(kind))
         self.assertEqual((next(gen).kind, order), ("act", ["route", "read"]))     # observe ran; the action stage is next
         with self.assertRaises(StopIteration):
             gen.send(None)                                  # alone: act(), whose last rows are still running
-        self.assertEqual(order[2:], ["action", "read", "debug"])
+        # the action is out and the scheduler is told so before anything reads the device
+        self.assertEqual(order[2:], ["action", "answer marked", "read", "debug"])
 
     async def test_close_frees_the_session(self):
         (a,) = await self.start(lambda s: "action", robots=1, speculate=False)

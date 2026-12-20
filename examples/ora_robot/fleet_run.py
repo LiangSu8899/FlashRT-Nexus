@@ -48,14 +48,20 @@ def robot(i, fleet, provider, a, shapes, t_zero, out):
         t_req = time.perf_counter()
         texts = 0
         while True:   # a reasoning turn answers with text: the same frame goes again at once
-            arr, done, box = lease.arrive(), threading.Event(), {}
-            t = lease.submit(provider.turn(fleet, client, obs, state + 0.01 * k, lambda kind, **f: box.update({kind: f})),
-                             arr, "observe", "observe_rest", on_done=lambda t: done.set())
+            arr, done, heard, box = lease.arrive(), threading.Event(), threading.Event(), {}
+
+            def emit(kind, box=box, heard=heard, **f):
+                box[kind] = f
+                if kind == "action":        # the robot has its chunk here; the turn still has work on the model
+                    heard.set()
+            t = lease.submit(provider.turn(fleet, client, obs, state + 0.01 * k, emit), arr, "observe", "observe_rest",
+                             on_done=lambda t, done=done, heard=heard: (done.set(), heard.set()))
+            heard.wait()
+            if "action" in box:
+                break
             done.wait()
             if t.error is not None:
                 raise t.error
-            if t.result == "action":
-                break
             if t.result == "done":      # (drawn frames do not finish tasks; start the episode again)
                 lease.reset(1000 + i + 17 * k, client.clear)
             lease.rest(again=0.002)
@@ -70,11 +76,16 @@ def robot(i, fleet, provider, a, shapes, t_zero, out):
         stall = 0.0 if start_prev is None else max(0.0, arrive - (start_prev + period))
         start = arrive + startup if rest else start_prev + period
         tm = box["action"]["timing"]
-        rows.append(dict(chunk=k, t=t_req - t_zero, ms=(arrive - t_req) * 1e3, late_ms=late * 1e3, stall_ms=stall * 1e3,
-                         held_ms=hold * 1e3, texts=texts, shared=tm.get("shared", 1.0), queued_ms=tm.get("queued_ms", 0.0),
-                         model_ms=tm["total_ms"]))
+        row = dict(chunk=k, t=t_req - t_zero, ms=(arrive - t_req) * 1e3, late_ms=late * 1e3, stall_ms=stall * 1e3,
+                   held_ms=hold * 1e3, texts=texts, shared=tm.get("shared", 1.0), queued_ms=tm.get("queued_ms", 0.0),
+                   model_ms=tm["total_ms"])
+        rows.append(row)
         start_prev = start
         obs = frames(rng, shapes)        # the next observation, drawn while the chunk plays
+        done.wait()                      # (the rest of the turn; its figures come after the action)
+        if t.error is not None:
+            raise t.error
+        row["resident"] = box.get("debug", {}).get("resident", 0)
         time.sleep(max(0.0, (arrive if rest else start) + turn - time.perf_counter()))
     lease.close()
     out[i] = rows
@@ -130,10 +141,11 @@ def main():
         row = dict(robots=n, requests=len(rows), p50=S.median(ms), p95=pct(ms, 95), max=max(ms),
                    on_time=100 * (1 - late / len(rows)), stalls=stalls, reasoning_turns=texts, shared_calls=calls,
                    mean_width=turns / calls if calls else 1.0, gpu_busy=100 * busy, chunks_per_s=len(rows) / wall,
-                   model_p50=S.median(r["model_ms"] for r in rows))
+                   model_p50=S.median(r["model_ms"] for r in rows), queued_p50=S.median(r["queued_ms"] for r in rows),
+                   resident=S.median(r["resident"] for r in rows))
         rows_out.append(row)
         print(f"robots {n}: action request p50 {row['p50']:6.1f} p95 {row['p95']:6.1f} max {row['max']:6.1f} ms (model "
-              f"{row['model_p50']:.1f}) | on time {row['on_time']:5.1f}% stalls {stalls} | reasoning turns {texts} | shared calls "
+              f"{row['model_p50']:.1f}, between stages {row['queued_p50']:.1f}, {row['resident']:.0f} rows resident) | on time {row['on_time']:5.1f}% stalls {stalls} | reasoning turns {texts} | shared calls "
               f"{calls} (mean width {row['mean_width']:.1f}) | GPU busy {row['gpu_busy']:.0f}% | {row['chunks_per_s']:.1f} chunks/s",
               flush=True)
     est = {k: round(v * 1e3, 1) for k, v in sorted(fleet.sched.est.items())}
