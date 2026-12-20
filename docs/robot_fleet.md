@@ -118,30 +118,35 @@ reset, and the other robots are served as before.
 ## Measurements
 
 One RTX PRO 6000 Blackwell Server Edition, the Ora mixed NVFP4 / FP8 checkpoints with DFlash 2, the reference
-station (real-time clock, GPU rendering) and suite client, 3 tasks. Official: the Ora SGLang server (fast profile)
-and the Ora TensorRT-LLM server (one process per robot), same machine.
+station (real-time clock, GPU rendering on the same card) and suite client, 3 tasks. Official: the Ora SGLang server
+(fast profile) and the Ora TensorRT-LLM server (one process per robot), same machine.
 
 Action request latency at the client (median) and chunks counted late by the station per episode (of 119):
 
 | Robots | This backend | Ora SGLang | Ora TensorRT-LLM |
 |---|---|---|---|
-| 1 | 57 ms, 6 late | 134 ms, 114 late | 90 ms, 6 late |
-| 2 | 58 ms, 5 late | 190 ms, 119 late | 173 ms, 110 late |
-| 3 | 87 ms, 12 late | 245 ms, 119 late | 273 ms, 118 late |
+| 1 | 56 ms, 6 late | 134 ms, 114 late | 90 ms, 6 late |
+| 2 | 56 ms, 5 late | 190 ms, 119 late | 173 ms, 110 late |
+| 3 | 81 ms, 10 late | 245 ms, 119 late | 273 ms, 118 late |
 
 | Robots | Wall time of a 20 s episode: this backend | Ora SGLang | Ora TensorRT-LLM |
 |---|---|---|---|
 | 1 | 20.4 s | 21.7 s | 21.1 s |
-| 2 | 20.7 s | 26.5 s | 24.8 s |
+| 2 | 20.8 s | 26.5 s | 24.8 s |
 | 3 | 21.6 s | 32.9 s | 37.4 s |
 
-The late chunks that remain with one or two robots are the reasoning turns themselves. Task success over these runs
-(12 episodes per row from two robots on): 5/6, 9/12, 9/12 here; 6/6, 11/12, 10/12 (SGLang); 6/6, 11/12, 9/12
-(TensorRT-LLM); the samples are small and one of the three tasks succeeds about half of the time with every server.
+About five of the late chunks per episode are the reasoning turns themselves (the robot stops to think with any
+server). Action requests of this backend, p95 / p99: 58 / 59 ms (1 robot), 67 / 91 ms (2), 116 / 147 ms (3); over
+the 101 ms a chunk has at the client: none, 0.1 %, 6-9 %. Task success over these runs (12 episodes per row from
+two robots on): 5/6, 11/12, 11/12 here; 6/6, 11/12, 10/12 (SGLang); 6/6, 11/12, 9/12 (TensorRT-LLM); the samples
+are small and one of the three tasks succeeds about half of the time with every server.
 
-With recorded observation streams replayed on the robots' clock (`examples/ora_robot/robots.py`, no simulator): 2 robots 56 ms median, 98% of the
-chunks on time; 3 robots 66-75 ms, 97-98%; 4 robots 135 ms, 42% (four observations alone take 132 of the 167 ms).
-An action request that arrives while another robot reasons takes 56 ms, as any other.
+With virtual robots on the same clock (`examples/ora_robot/robots.py`, no simulator; recorded observation streams):
+2 robots 57 ms median and every chunk without a reasoning turn on time; 3 robots 62-65 ms, 98-99 % on time; 4 robots
+125 ms, 50 % (four observations alone take 132 of the 167 ms). An action request that arrives while another robot
+reasons takes 56 ms, as any other.
+
+Four episodes on one model take 16.9 GiB of GPU memory (one: 14.7 GiB).
 
 ## Correctness
 
@@ -155,10 +160,12 @@ An action request that arrives while another robot reasons takes 56 ms, as any o
 ## Limits
 
 - One GPU; sessions do not move between GPUs.
-- The observations set the capacity: with 33 ms each, the action turns and the tail rows, 3 robots fit in a period
-  with every chunk on time on this card; a fourth does not.
+- The observations set the capacity: with 33 ms each, the action turns and the tail rows, three robots use about
+  80 % of a period on this card when their action turns are shared, and a fourth does not fit. With three robots on
+  the real station 6-9 % of the action requests come later than the lookahead wants (the robot keeps moving).
 - A shared action turn takes at most 4 robots (beyond 4 rows the decode kernels take another numeric path), and its
   CUDA graph is captured per group of sessions: suited to a handful of robots per GPU.
-- A robot's phase only changes when it has no chunk due. Two robots that end up close keep sharing or waiting until
-  one of them reasons.
+- A robot's phase only changes when it has no chunk due, and phases are placed one robot at a time, without
+  planning them together with the shared units (with three robots there is not always a free slot of a whole
+  request; two that arrive together share their action turn, a third in between makes one of them late).
 - The period and the budget are server options, the same for every robot.

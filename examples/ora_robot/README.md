@@ -72,9 +72,9 @@ action request latency and chunks the station counts late per episode (of 119):
 
 | Robots | This example | Ora SGLang | Ora TensorRT-LLM (a process per robot) |
 |---|---|---|---|
-| 1 | 57 ms, 6 late | 134 ms, 114 late | 90 ms, 6 late |
-| 2 | 58 ms, 5 late | 190 ms, 119 late | 173 ms, 110 late |
-| 3 | 87 ms, 12 late | 245 ms, 119 late | 273 ms, 118 late |
+| 1 | 56 ms, 6 late | 134 ms, 114 late | 90 ms, 6 late |
+| 2 | 56 ms, 5 late | 190 ms, 119 late | 173 ms, 110 late |
+| 3 | 81 ms, 10 late | 245 ms, 119 late | 273 ms, 118 late |
 
 The official session-isolation test passes (every robot's transcript is identical alone and concurrent). Design,
 options, measurements and limits: [`docs/robot_fleet.md`](../../docs/robot_fleet.md). `robots.py` runs virtual
