@@ -57,6 +57,18 @@ On this card the official answers are later than the station's 101 ms with one r
 the station's clock ask, two are placed and run 100 % on time at 47 ms (a third would be 0.90 of the period,
 unshared); four at half rate are placed together and run 100 % on time.
 
+**One H200** (the same program and checkpoints, 44 ms per request; a cloud container):
+
+| Robots | Nexus fleet + FlashRT native: one server | Official TensorRT-LLM: a server process per robot | Official SGLang: one engine |
+|---|---|---|---|
+| 1 | **47 ms, 99 % on time**, 0 stalls | 94 ms, 99 - 100 %, 0 - 1 stalls | 89 - 90 ms, 99 %, 1 stall |
+| 2 | **47 ms, 99 %**, 0 stalls | 173 - 196 ms, 6 %, 77 - 170 stalls | 118 - 123 ms, 7 - 22 %, 1 - 2 stalls |
+| 3 | **62 - 74 ms, 99 %**, 1 stall | 279 - 293 ms, 3 %, 251 - 283 stalls | 157 - 161 ms, 4 %, 81 - 103 stalls |
+| 4 | 84 - 86 ms, 69 - 73 %, 28 - 34 stalls | 381 - 383 ms, 3 %, 379 - 381 stalls | 204 ms, 3 %, 329 - 337 stalls |
+
+Here the official servers answer one robot in time and no more. Admission places two of four robots on the station's
+clock (100 % on time at 44 ms); with admission off, three run 100 % on time in these tests.
+
 What is different, side by side:
 
 | | Official TensorRT-LLM | Official SGLang | Nexus fleet |

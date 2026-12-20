@@ -181,3 +181,17 @@ Per task (5 seeds each): count one into opaque box 5/5 and 5/5; in-hand transfer
 3/5 and 1/5. The official answer (105 ms) is later than the station's 101 ms, so nearly every chunk of it arrives
 late. With the mixed NVFP4 pair the native path solves 12 / 15 at 61.1 / 66.5 ms. Several robots on this card:
 [`docs/fleet_admission.md`](../../docs/fleet_admission.md).
+
+### H200
+
+One H200 on Hugging Face Jobs, the same program and FP8 checkpoints, both stacks on the same machine, seeds 0-4 x 3
+tasks (15 episodes each). The container has no GPU graphics: the station runs in lockstep, as on the RTX PRO 6000
+above.
+
+| | Official | FlashRT native + this session | Speedup |
+|---|---|---|---|
+| Action request, p50 / p95 | 92.4 / 94.6 ms | **47.2 / 49.7 ms** | **1.96x / 1.90x** |
+| Request with reasoning text, p50 / p90 | 219.5 / 240.5 ms | **124.2 / 148.8 ms** | **1.77x / 1.62x** |
+| First request of an episode (median) | 253 ms | 162 ms | 1.56x |
+| Model time per episode (median) | 11.9 s | 6.1 s | 1.94x |
+| **Task success** | **12 / 15** | **12 / 15** | |
