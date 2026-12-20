@@ -4,7 +4,7 @@ import threading
 import time
 import unittest
 
-from flashrt_nexus.fleet import ChunkClock, Fleet
+from flashrt_nexus.fleet import ChunkClock, Fleet, LeaseClosed
 from flashrt_nexus.stage_scheduler import ACTION, TEXT
 
 
@@ -156,6 +156,91 @@ class FleetTest(unittest.TestCase):
             a.check()
         a.reset(2)
         a.check()
+
+    def test_a_reset_that_fails_keeps_the_lease_failed(self):
+        f = self.fleet(1)
+        a = f.take()
+        a.reset(1)
+        tail = RuntimeError("tail failed")
+        a.failed = tail
+        self.p.fail_reset = ValueError("no reset")
+        with self.assertRaisesRegex(ValueError, "no reset"):
+            a.reset(2)
+        self.assertIs(a.failed, tail)                     # the provider's reset did not go through: still unusable
+        self.p.fail_reset = None
+
+        def also():
+            raise KeyError("adapter state")
+        with self.assertRaises(KeyError):
+            a.reset(3, also)
+        self.assertIs(a.failed, tail)                     # ... nor did the adapter's part
+        a.reset(4, lambda: None)
+        self.assertIsNone(a.failed)                       # both went through
+        self.assertEqual(a.session.seed, 4)
+
+    def test_a_reset_that_fails_makes_a_good_lease_fail(self):
+        f = self.fleet(1)
+        a = f.take()
+        a.reset(1)
+        self.p.fail_reset = ValueError("no reset")
+        with self.assertRaises(ValueError):
+            a.reset(2)
+        with self.assertRaisesRegex(ValueError, "no reset"):
+            a.check()                                     # the session's state is unknown until a reset succeeds
+        self.p.fail_reset = None
+        a.reset(3)
+        a.check()
+
+    def test_a_closed_lease_cannot_touch_the_session_of_the_next_client(self):
+        f = self.fleet(1)
+        a = f.take()
+        a.reset(1)
+        a.close()
+        b = f.take()
+        self.assertIs(b.session, a.session)               # the pool handed the session on
+        b.reset(2)
+        with self.assertRaises(LeaseClosed):
+            a.reset(77)
+        self.assertEqual(b.session.seed, 2)
+        ran = []
+        with self.assertRaises(LeaseClosed):
+            a.on_worker(lambda: ran.append("call"))
+        with self.assertRaises(LeaseClosed):
+            a.idle(self.p.turn(f, a.session, "stale", ran.append), "stage")
+        arr = a.arrive()
+        with self.assertRaises(LeaseClosed):
+            a.submit(self.p.turn(f, a.session, "stale", ran.append), arr, "stage")
+        b.on_worker(lambda: None)                         # (everything queued has run)
+        self.assertEqual((ran, self.p.calls), ([], []))
+        expected = dict(f.sched._expect)
+        a.delivered(arr)                                  # the stale client's clock does not reach the scheduler
+        a.rest(again=0.01)
+        self.assertEqual(f.sched._expect, expected)
+        self.assertEqual(a.hold(arr), 0.0)
+        a.close()                                         # closing again: nothing, and b keeps its session
+        self.assertEqual((f.live, len(f.free)), ([b], 0))
+        got, done = self.request(f, b, "mine")
+        self.assertTrue(done.wait(5))
+        self.assertEqual(got, [("alone", "mine", 1)])
+
+    def test_close_waits_for_what_was_queued_and_takes_nothing_after(self):
+        f = self.fleet(1)
+        a = f.take()
+        a.reset(1)
+        self.p.gate = threading.Event()                   # the turn blocks on the worker
+        got, done = self.request(f, a, "last")
+        closing = threading.Thread(target=a.close)
+        closing.start()
+        time.sleep(0.05)
+        self.assertTrue(a.closed)
+        self.assertEqual(len(f.free), 0)                  # not given back while its turn runs
+        with self.assertRaises(LeaseClosed):
+            self.request(f, a, "too late")
+        self.p.gate.set()
+        closing.join(5)
+        self.assertFalse(closing.is_alive())
+        self.assertTrue(done.is_set())
+        self.assertEqual((got, len(f.free)), ([("alone", "last", 1)], 1))
 
 
 if __name__ == "__main__":

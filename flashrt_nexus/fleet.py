@@ -15,6 +15,7 @@ its client's `Lease`, which gives it the class and deadline the client's clock i
 """
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import Any, Generator, Protocol, Sequence
 
@@ -112,14 +113,29 @@ class ChunkClock:
         self.beat = self.rest_req = None
 
 
+class LeaseClosed(RuntimeError):
+    """The lease was closed: its session is back in the pool, or already another client's."""
+
+
 class Lease:
-    """One client's hold on a session of the fleet."""
+    """One client's hold on a session of the fleet. After `close()` the session belongs to the pool and then to the
+    next client: every entry that would run something on it (`submit`, `idle`, `reset`, `on_worker`) raises
+    `LeaseClosed`, and the clock entries no longer reach the scheduler."""
 
     def __init__(self, fleet: "Fleet", session, clock: ChunkClock):
         self.fleet, self.session, self.clock = fleet, session, clock
         self.failed = None           # the session's state is unknown (a stage or a rollback failed): until reset
         self.closed = False
         self.stats = dict(requests=0, late=0, held_ms=0.0)
+        self._lock = threading.Lock()   # a turn is queued or the lease is closed, never both at once
+
+    def _queue(self, gen: Generator, stage: str, klass: int, deadline=None, on_done=None) -> Turn:
+        """Queue a turn on the session, unless the lease is closed. Under the lock `close()` takes: a turn queued
+        here is ahead of close's own step on the worker, so the session is not given back before it has run."""
+        with self._lock:
+            if self.closed:
+                raise LeaseClosed("the lease is closed: its session is no longer this client's")
+            return self.fleet.sched.submit(self.session, gen, stage, klass, deadline, on_done)
 
     def arrive(self) -> Arrival:
         self.stats["requests"] += 1
@@ -130,17 +146,17 @@ class Lease:
         to yield to, but it is served before reasoning stages (`rest_stage`: the name its first stage is timed
         under, when it costs something else than a playing client's)."""
         if a.waiting:
-            return self.fleet.sched.submit(self.session, gen, rest_stage or stage, TEXT, None, on_done)
-        return self.fleet.sched.submit(self.session, gen, stage, ACTION, a.due, on_done)
+            return self._queue(gen, rest_stage or stage, TEXT, None, on_done)
+        return self._queue(gen, stage, ACTION, a.due, on_done)
 
     def idle(self, gen: Generator, stage: str) -> Turn:
         """Work nobody waits for yet (a predicted request): after everything else, and cancellable."""
-        return self.fleet.sched.submit(self.session, gen, stage, IDLE)
+        return self._queue(gen, stage, IDLE)
 
     def hold(self, a: Arrival) -> float:
         """How long to keep the chunk answering `a` before it goes out: it has no deadline when the client is at
         rest, and its delivery sets the grid of the client's later requests."""
-        if not a.waiting:
+        if not a.waiting or self.closed:
             return 0.0
         f = self.fleet
         return place_phase(self.clock.grid(f.sched.clock()), f.beats(self), self.clock.period, f.sched.service(),
@@ -149,13 +165,16 @@ class Lease:
     def delivered(self, a: Arrival):
         nxt, late = self.clock.delivered(a, self.fleet.sched.clock())
         self.stats["late"] += late
-        self.fleet.sched.expect(self.session, nxt)
+        with self._lock:
+            if not self.closed:                  # (the session's expected arrivals are the next client's by then)
+                self.fleet.sched.expect(self.session, nxt)
 
     def rest(self, again: float | None = None):
         """The client stops. again: it is expected to ask again this many seconds from now."""
         self.clock.rest()
-        if again is not None and not self.closed:
-            self.fleet.sched.expect(self.session, self.fleet.sched.clock() + again)
+        with self._lock:
+            if again is not None and not self.closed:
+                self.fleet.sched.expect(self.session, self.fleet.sched.clock() + again)
 
     def check(self):
         if self.failed is not None:
@@ -163,27 +182,48 @@ class Lease:
 
     def on_worker(self, fn):
         """fn() on the worker, bound to this session, after its queued turns (blocking)."""
-        return self.fleet.sched.call(self.session, fn)
+        done = threading.Event()
+
+        def gen():
+            return fn()
+            yield  # pragma: no cover
+
+        t = self._queue(gen(), "call", ACTION, None, lambda _: done.set())
+        done.wait()
+        if t.error is not None:
+            raise t.error
+        return t.result
 
     def reset(self, seed: int | None, also=None):
-        """A new episode (blocking). also(): the adapter's own per-episode state, cleared on the worker with it."""
+        """A new episode (blocking). also(): the adapter's own per-episode state, cleared on the worker with it.
+        The lease is usable again only when the provider's reset and also() both went through: if either fails the
+        session's state is unknown, and the lease stays (or becomes) failed until a reset that succeeds."""
+        if self.closed:
+            raise LeaseClosed("the lease is closed: its session is no longer this client's")
         self.clock.reset()
 
         def run():
+            try:
+                self.fleet.provider.reset(self.session, seed)
+                if also is not None:
+                    also()
+            except BaseException as e:
+                if self.failed is None:
+                    self.failed = e
+                raise
             self.failed = None
-            self.fleet.provider.reset(self.session, seed)
-            if also is not None:
-                also()
         self.on_worker(run)
 
     def close(self):
-        """Give the session back (blocking): only once nothing of this client runs on the worker."""
-        if self.closed:
-            return
-        self.closed = True
+        """Give the session back (blocking): only once nothing of this client runs on the worker. Closing again does
+        nothing. From here on nothing can be queued through this lease."""
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
         self.clock.beat = None
         try:
-            self.on_worker(lambda: None)
+            self.fleet.sched.call(self.session, lambda: None)     # behind everything this client queued
         finally:
             self.fleet._release(self)
 
