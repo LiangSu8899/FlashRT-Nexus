@@ -149,6 +149,9 @@ weights (8 GiB per width here), and the batched pipeline is not exact against th
 
 ## Several cards: admission and placement
 
+(The guide to using this, with the settings and every measurement: [fleet_admission.md](fleet_admission.md). This
+section is the design.)
+
 One fleet is one model on one card, served by one thread. Several cards are several workers, a process each (a
 model's thread holds its interpreter between kernel launches, so two models in one process slow each other). A
 client is placed on a worker when its episode opens and its requests go to that worker from then on: placement is a
@@ -188,20 +191,21 @@ Two figures had to be right before the test was:
   a turn marks the moment (`Fleet.answered()`) and the scheduler keeps it as `"<stage>:answer"`.
 
 **Measured** (`examples/ora_robot/cards.py`: a worker process per card, a front that admits and places, drawn-frame
-robots on the station's clock; Ora on 8 x A800, three 450x600 cameras, a request alone 97.8 ms to its answer by the
+robots on the station's clock; Ora on 8 x A800, three 450x600 cameras, a request alone 98 ms to its answer by the
 workers' own figures):
 
 | Robots asked | Admission | Placed | Action request p50 | On time |
 |---|---|---|---|---|
-| 10 at the station's clock (166.7 ms period, answer due in 101.3 ms) | on, spread | 8, one per card; 2 refused | 96.7 - 97.8 ms (p95 98 - 99) | 100 % of 432 |
-| 18 at half rate (333.3 ms, due in 214.7 ms) | on, spread | 16, two per card; 2 refused | 97 - 113 ms (p95 117 - 154) | 100 % of 560 |
-| 20 at half rate | off: dealt out in turn | three on four cards, two on four | three per card: 97 - 191 ms (p95 182 - 213); two per card as above | three per card 98.3 % (7 of 420 late); two per card 100 % |
-| 4 at the station's clock + 9 at half rate | on, pack | 12: the station robots alone on four cards, the others in pairs; 1 refused | 96.9 - 97.1 ms; pairs 97 - 109 ms | 100 % of 420 |
+| 10 at the station's clock (166.7 ms period, answer due in 101.3 ms) | on, spread | 8, one per card; 2 refused | 96.8 - 97.5 ms (p95 98 - 100) | 99.8 % of 432 |
+| 18 at half rate (333.3 ms, due in 214.7 ms) | on, spread | 16, two per card; 2 refused | 97 - 116 ms (p95 117 - 155) | 100 % of 560 |
+| 20 at half rate | off: dealt out in turn | three on four cards, two on four | three per card: 97 - 192 ms (p95 184 - 211); two per card as above | three per card 98.6 % (6 of 420 late); two per card 100 % |
+| 4 at the station's clock + 9 at half rate | on, pack | 12: the station robots alone on four cards, the others in pairs; 1 refused | 97.1 - 97.4 ms; pairs 97 - 109 ms | 100 % of 420 |
 
-A card carries one robot at the station's clock (a second one does not fit in the period: 38 % on time, 19 stalls
-measured on one card) or two at half rate. A third at half rate loads the card to 0.94 and most of its chunks are
-still on time, but not all: the load bound is what refuses it. Cards do not disturb each other: eight workers at once
-measure the stage times of one.
+A card carries one robot at the station's clock (a second one does not fit in the period: 8 % on time measured on
+one card) or two at half rate. A third at half rate loads the card to 0.93 and most of its chunks are still on time,
+but not all: the load bound is what refuses it. Cards do not disturb each other: eight workers at once measure the
+stage times of one. The test against 16 forced configurations, the other placement policy, a slower mode of the
+model and long episodes: [fleet_admission.md](fleet_admission.md).
 
 What the figures do not show is the request's length. Ora's observation stage grows with the rows the session keeps
 (94.1 ms at 1028 resident rows, 96.8 ms at 2884), so a worker's estimate follows its clients' episodes.
