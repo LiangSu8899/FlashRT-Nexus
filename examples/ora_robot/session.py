@@ -30,29 +30,13 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
                                              BackendTaskDoneEvent, BackendTextDeltaEvent, EpisodeContext, Route,
                                              StreamingChat, StreamingObservation)
 
+if __package__:
+    from .provider import VisionCandidate
+else:   # run as a file
+    from provider import VisionCandidate
+
 _LOG = logging.getLogger(__name__)
 _DONE = object()
-
-
-class VisionCandidate:
-    """Last encoded frames; an observation whose frames are byte-equal reuses the encoded tokens."""
-
-    def __init__(self):
-        self.frames = None
-        self.hits = self.misses = 0
-
-    def matches(self, images) -> bool:
-        ok = self.frames is not None and len(images) == len(self.frames) and all(
-            a.shape == b.shape and np.array_equal(a, b) for a, b in zip(images, self.frames))
-        self.hits += ok
-        self.misses += not ok
-        return ok
-
-    def keep(self, images):
-        self.frames = [np.array(im, copy=True) for im in images]
-
-    def clear(self):
-        self.frames = None
 
 
 def _same_observation(a: StreamingObservation, b: StreamingObservation) -> bool:

@@ -17,10 +17,40 @@ import numpy as np
 
 from flashrt_nexus.stage_scheduler import IDLE, TEXT
 
-if __package__:
-    from .session import VisionCandidate
-else:   # run as a file
-    from session import VisionCandidate
+
+def ora_model(policy, drafter=None, camera_shapes=((450, 600),) * 3, device="cuda", **kw):
+    """FlashRT's Ora program for the card: `OraRtx` on SM 12 (RTX 50, RTX PRO Blackwell), `OraRtxSm80` on SM 8.0
+    (A100 / A800). The provider below only uses what the two share (the program is one, the hardware parts differ)."""
+    import torch
+    cap = torch.cuda.get_device_capability(device)
+    if cap == (8, 0):
+        from flash_rt.models.ora.pipeline_rtx_sm80 import OraRtxSm80 as Program
+    elif cap[0] == 12:
+        from flash_rt.models.ora.program_rtx import OraRtx as Program
+    else:
+        raise RuntimeError(f"no FlashRT Ora program for SM {cap[0]}.{cap[1]} in this example")
+    return Program(policy, drafter, camera_shapes=camera_shapes, device=device, **kw)
+
+
+class VisionCandidate:
+    """Last encoded frames; an observation whose frames are byte-equal reuses the encoded tokens."""
+
+    def __init__(self):
+        self.frames = None
+        self.hits = self.misses = 0
+
+    def matches(self, images) -> bool:
+        ok = self.frames is not None and len(images) == len(self.frames) and all(
+            a.shape == b.shape and np.array_equal(a, b) for a, b in zip(images, self.frames))
+        self.hits += ok
+        self.misses += not ok
+        return ok
+
+    def keep(self, images):
+        self.frames = [np.array(im, copy=True) for im in images]
+
+    def clear(self):
+        self.frames = None
 
 
 class NotAhead(Exception):

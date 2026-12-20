@@ -1,7 +1,7 @@
 """Serve an Ora policy with the FlashRT native backend behind the official Ora streaming server.
 
 Same wire protocol, admission, cameras and contract fields as ``scripts/serve_qwen35_trt_streaming.py``; the model
-is FlashRT's ``OraRtx`` (native kernels, CUDA graphs, DFlash 2) and the episode session is
+is FlashRT's Ora program for the card (native kernels, CUDA graphs, DFlash 2) and the episode session is
 ``examples/ora_robot/session.py``. Run from an Ora checkout (``ora`` importable) with FlashRT on the path, as a file
 (the TensorRT-LLM wheel of the official environment installs a top-level ``examples`` package) or as a module:
 
@@ -28,15 +28,16 @@ from ora.inference.streaming import StreamingInferenceServer, StreamingServerCfg
 from ora.inference.streaming.startup_warmup import DEFAULT_WARMUP_PROMPT, warm_up_backend  # noqa: E402
 
 from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
-from flash_rt.models.ora.program_rtx import OraRtx  # noqa: E402
 
 if __package__:
     from .fleet import OraFleetBackend  # noqa: E402
+    from .provider import ora_model  # noqa: E402
     from .session import OraFlashRtBackend  # noqa: E402
 else:   # run as a file
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # flashrt_nexus
     from fleet import OraFleetBackend  # noqa: E402
+    from provider import ora_model  # noqa: E402
     from session import OraFlashRtBackend  # noqa: E402
 
 EMBODIMENT = "xdof_bimanual_chunk_rel_eef_rot6d_measured_anchor"
@@ -123,8 +124,8 @@ def main():
         keys.append(k)
         shapes.append((h, w, 3))
     t0 = time.perf_counter()
-    model = OraRtx(a.policy, a.drafter, max_seq=a.max_context_tokens, camera_shapes=[s[:2] for s in shapes],
-                   action_temperature=a.action_temperature, action_top_k=a.action_top_k)
+    model = ora_model(a.policy, a.drafter, camera_shapes=[s[:2] for s in shapes], max_seq=a.max_context_tokens,
+                      action_temperature=a.action_temperature, action_top_k=a.action_top_k)
     if tuple(keys) != model.L.CAMERAS:
         raise ValueError(f"cameras must be {model.L.CAMERAS} in this order")
     robot = get_robot_config(a.embodiment_id)

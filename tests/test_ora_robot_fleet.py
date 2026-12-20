@@ -54,7 +54,7 @@ def load():
             "ora.inference.streaming.backend": stub}
     with patch.dict(sys.modules, mods):
         out = []
-        for name in ("session", "provider", "fleet"):
+        for name in ("provider", "session", "fleet"):
             spec = importlib.util.spec_from_file_location(name, ROOT / "examples" / "ora_robot" / f"{name}.py")
             mod = importlib.util.module_from_spec(spec)
             sys.modules[name] = mod
