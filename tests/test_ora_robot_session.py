@@ -1,6 +1,6 @@
 """Exercise the Ora worker and episode lifecycle without Ora, checkpoints or a GPU."""
 import asyncio
-import importlib.util
+import importlib
 import sys
 import unittest
 from pathlib import Path
@@ -11,12 +11,12 @@ import numpy as np
 
 
 def load_session():
-    path = Path(__file__).resolve().parents[1] / "examples" / "ora_robot" / "session.py"
-    spec = importlib.util.spec_from_file_location("ora_robot_session", path)
-    module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, {"ora.inference.streaming.backend": Mock()}):
-        spec.loader.exec_module(module)
-    return module
+    root = Path(__file__).resolve().parents[1]
+    with (
+        patch.object(sys, "path", [str(root / "examples"), str(root), *sys.path]),
+        patch.dict(sys.modules, {"ora.inference.streaming.backend": Mock()}),
+    ):
+        return importlib.import_module("ora_robot.session")
 
 
 ora = load_session()
