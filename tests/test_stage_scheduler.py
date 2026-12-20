@@ -235,6 +235,7 @@ class StageSchedulerTest(unittest.TestCase):
 
         def gen():
             ran.append(1)
+            clock.t += 0.090
             return None
             yield
         s.expect("a", clock.t + 0.002)
@@ -469,6 +470,16 @@ class StageSchedulerTest(unittest.TestCase):
             drain(s)
         self.assertAlmostEqual(s.est["observe"], 0.033, places=3)
         self.assertAlmostEqual(s.service(), 0.050, places=3)
+
+    def test_measurements_are_counted_per_kind(self):
+        s, clock, port = make(est={"observe": 0.010, "act": 0.050, "round": 0.008})   # figures of some other card
+        self.assertEqual(s.measured, {})
+        for i in range(3):
+            s.submit("a", action(s, clock, port, "a", []), "observe", ACTION, deadline=clock.t + 1)
+            drain(s)
+        self.assertEqual(s.measured, {"observe": 3, "act": 3})                # "round" is still its seed
+        self.assertAlmostEqual(s.est["observe"], 0.033 + (0.010 - 0.033) * 0.8 ** 3)   # a fifth of the way each time
+        self.assertAlmostEqual(s.est["round"], 0.008)
 
     def test_worker_thread_and_call(self):
         port = Port()
