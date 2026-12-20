@@ -78,7 +78,7 @@ class OraProvider:
     def describe(self) -> dict:
         act = {"shared": (2, 3, 4), "exact": True, "after": "observe"} if self.batch else {}
         return {"stages": {"observe": {}, "act": act, "tail": {}, "round": {}, "think_end": {}},
-                "request": ("observe", "act"),
+                "request": ("observe", "act"), "idle": ("tail",),
                 # first values (RTX PRO 6000); the scheduler replaces them with what it measures
                 "estimates": {"observe": 0.034, "observe_rest": 0.034, "observe_ahead": 0.024, "act": 0.017,
                               "actx2": 0.019, "actx3": 0.021, "actx4": 0.023, "round": 0.008, "think_end": 0.004,
@@ -167,6 +167,8 @@ class OraProvider:
                           queued_ms=(t_act - t_obs) * 1e3, shared=float(shared), vision_reused=float(reuse),
                           total_ms=total)
             emit("action", tokens=tuple(r.tokens), actions=r.actions, timing=timing)    # out before anything waits
+            if res is None:
+                fleet.answered()               # (the stage goes on: the reads below wait for its last rows)
             if res is None:                    # (act() left its last rows running: these reads wait for them)
                 nxt, resident, t_base = m.sampling_state(), int(m.preserved_len), m.t_base
             else:

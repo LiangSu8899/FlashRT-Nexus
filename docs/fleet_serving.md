@@ -33,6 +33,7 @@ never learns a deadline or another client's timing.
 | `StageScheduler` + policy | turns, stages, deadlines, expected arrivals, measured stage times | models, protocols |
 | `ChunkClock` | when a chunk-playing client asks next and when its chunk is due | models, the scheduler |
 | `Fleet`, `Lease` | which client holds which session, its clock, where its phase goes | what a stage computes, wire formats |
+| placement (`flashrt_nexus/placement.py`) | what every worker reports about itself, a new client's clock | requests, sessions, models |
 | adapter (an example, a transport) | the protocol | kernels |
 
 ## What the provider declares
@@ -83,6 +84,8 @@ class FleetProvider(Protocol):
 - **Lease.** A client's hold on a session: class and deadline of its requests from its clock, the hold of a chunk
   that has no deadline, failure state (a session whose stage or rollback failed refuses requests until reset), and
   the slot's return once the worker is done with it.
+- **Admission and placement** (`placement.py`; next section). Whether a new client is taken at all and by which
+  worker, from the figures the worker's scheduler already runs on.
 - **Transport.** Per protocol; it maps wire messages to requests and owns no model lifetime.
 
 ## Two providers, measured
@@ -144,6 +147,65 @@ Bringing pi0.5 in changed nothing in the scheduler's mechanism or the clock. It 
 Found on the provider side: FlashRT builds one batched pi0.5 pipeline per width, each with its own copy of the
 weights (8 GiB per width here), and the batched pipeline is not exact against the single one.
 
+## Several cards: admission and placement
+
+One fleet is one model on one card, served by one thread. Several cards are several workers, a process each (a
+model's thread holds its interpreter between kernel launches, so two models in one process slow each other). A
+client is placed on a worker when its episode opens and its requests go to that worker from then on: placement is a
+step of the control plane and has no data path.
+
+**What a worker reports** (`Fleet.state()`, plain data): the stages of a request, the stage times its scheduler
+measured, the widths its shared stages run at, the stages that follow an answer (`describe()["idle"]`), its
+clients' clocks and the sessions it has left. **What a client says**: its period and how long after a request its
+answer is due (`Demand`).
+
+**The test** (`fits`) has no figures of its own:
+
+| | |
+|---|---|
+| cost | one request up to its answer: its stages alone, the last one up to where the answer went out |
+| busy | the worker's time for one request of each client, with the stages that follow an answer. Sharing counts only when every stage of a request is shared; a shared stage behind an unshared one is shared when turns happen to meet, and admission keeps them apart instead |
+| load | busy per period |
+| wait | what a request may find in its way: nothing for a client alone; one stage that cannot be interrupted when the clients have one period (the fleet places their phases apart); every other client's request otherwise |
+
+A client fits when the worker has a session left, the load stays within `load_max` (0.8: the rest absorbs
+reasoning turns and stages that ran long) and cost + wait is within what is due, for every client of the worker.
+`place` picks among the workers that fit: `spread` the one left with the lowest load, `pack` the highest, which
+keeps cards empty for clients that need one to themselves. No worker fits: the caller refuses the client or queues
+it.
+
+Two figures had to be right before the test was:
+
+- **A seeded estimate.** The provider seeds the stage times (first values from some card) and the scheduler moves
+  them toward what it measures, a fifth of the way per request. After a worker's first ten requests the seed was
+  still a tenth of the estimate: 71.4 ms for a stage that takes 75.1 ms on this card, and a robot was admitted on
+  it. A worker therefore reports how often it measured each stage, and a front waits until its figures are its own
+  (`settled`: every stage of a request measured 20 times). The estimator itself stays as it is: replacing a seed by
+  the first measurement changed what the scheduler decides around rarely run stages, and on an RTX 5090 two robots
+  then met in one phase for a few chunks in two runs of five (none in seven with the moving estimate).
+- **The answer, not the stage.** Ora's action stage goes on for 5 ms after the action is out (25.9 ms against
+  20.9 ms: the rows that close the turn). The client waits for the first figure, the worker is busy for the second;
+  a turn marks the moment (`Fleet.answered()`) and the scheduler keeps it as `"<stage>:answer"`.
+
+**Measured** (`examples/ora_robot/cards.py`: a worker process per card, a front that admits and places, drawn-frame
+robots on the station's clock; Ora on 8 x A800, three 450x600 cameras, a request alone 97.8 ms to its answer by the
+workers' own figures):
+
+| Robots asked | Admission | Placed | Action request p50 | On time |
+|---|---|---|---|---|
+| 10 at the station's clock (166.7 ms period, answer due in 101.3 ms) | on, spread | 8, one per card; 2 refused | 96.7 - 97.8 ms (p95 98 - 99) | 100 % of 432 |
+| 18 at half rate (333.3 ms, due in 214.7 ms) | on, spread | 16, two per card; 2 refused | 97 - 113 ms (p95 117 - 154) | 100 % of 560 |
+| 20 at half rate | off: dealt out in turn | three on four cards, two on four | three per card: 97 - 191 ms (p95 182 - 213); two per card as above | three per card 98.3 % (7 of 420 late); two per card 100 % |
+| 4 at the station's clock + 9 at half rate | on, pack | 12: the station robots alone on four cards, the others in pairs; 1 refused | 96.9 - 97.1 ms; pairs 97 - 109 ms | 100 % of 420 |
+
+A card carries one robot at the station's clock (a second one does not fit in the period: 38 % on time, 19 stalls
+measured on one card) or two at half rate. A third at half rate loads the card to 0.94 and most of its chunks are
+still on time, but not all: the load bound is what refuses it. Cards do not disturb each other: eight workers at once
+measure the stage times of one.
+
+What the figures do not show is the request's length. Ora's observation stage grows with the rows the session keeps
+(94.1 ms at 1028 resident rows, 96.8 ms at 2884), so a worker's estimate follows its clients' episodes.
+
 ## Lowering to the model-runtime face
 
 The Python protocol is the reference form. Its terms are the face's: stages are `stages[]` (GRAPH where captured,
@@ -154,10 +216,15 @@ under `nexus/schedulers/` that takes deadlines.
 
 ## Open points
 
-- **Admission and placement.** A lease is refused only when the sessions run out. Capacity follows from the measured
-  table (a client costs its request's stage times per period, less what sharing saves) and should decide admission;
-  with more than one GPU, a placer above one scheduler per GPU, sessions moving as capsules at a stage boundary.
+- **Moving a session.** Placement happens once, when the episode opens. A worker whose estimates drift past what
+  its clients were admitted on (longer contexts, more reasoning) should hand a session to another worker as a
+  capsule at a stage boundary; so should a card that is drained.
+- **An upper figure for stages that vary.** A moving estimate is a typical time. What may start right before an
+  expected request (a call on the worker, the observation of a client at rest) should be judged by how long such a
+  stage can take; today the seeded values lean that way only by accident.
+- **The front.** The example's front starts its workers as local processes and talks to them over pipes; the same
+  three messages (state, place, start) over a network make it a front for several machines.
 - **Clients with different periods.** A lease has its own clock, but the phase of a chunk without a deadline is
-  placed as if the others had the same period.
+  placed as if the others had the same period, and admission counts a whole request of every other client as wait.
 - **Rollouts.** A lock-step clock and policy for training-time sampling with the same providers.
 - **Provider memory.** What a declared width costs in memory should be visible in `describe()`.
