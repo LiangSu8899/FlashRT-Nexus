@@ -21,6 +21,10 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
   request as a turn of those stages, with no protocol in it.
 - `robots.py`: virtual robots on a chunk-playing robot's clock, with recorded observation streams or drawn frames
   (a load generator for any Ora streaming server).
+- `fleet_run.py`: the same robots in process (no network, no official package): what one card carries and the stage
+  times its scheduler measures.
+- `cards.py`: several cards. A worker process per card and a front that admits, places or refuses every robot from
+  what the workers report ([`docs/fleet_admission.md`](../../docs/fleet_admission.md)).
 
 ## What the session adds to the model
 
@@ -37,7 +41,9 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
 
 ## Prerequisites
 
-- FlashRT with `libflashrt_hybrid_sm120.so` built for SM 12.0 (FlashRT `docs/ora_rtx_sm120.md`).
+- FlashRT with `libflashrt_hybrid_sm120.so` built for SM 12.0 (FlashRT `docs/ora_rtx_sm120.md`), or with
+  `libflashrt_hybrid_sm80.so` on an A100 / A800 (FlashRT `docs/ora_rtx_sm80.md`); `provider.ora_model` picks the
+  program by the card.
 - The `Amazon-FAR/Ora-NVFP4` policy and `Amazon-FAR/Ora-DFlash2-NVFP4` drafter.
 - An Ora checkout (the `ora` package: the official server, protocol and harness).
 
@@ -82,6 +88,30 @@ The official session-isolation test passes (every robot's transcript is identica
 options, measurements and limits: [`docs/robot_fleet.md`](../../docs/robot_fleet.md). `robots.py` runs virtual
 robots on that clock against any Ora streaming server (`--clients 3`, drawn frames unless `--obs` gives recorded
 streams).
+
+## Several cards: who is served, and where
+
+```bash
+python <FlashRT-Nexus>/examples/ora_robot/cards.py --policy <Ora-NVFP4> --drafter <Ora-DFlash2-NVFP4> \
+  --gpus 0,1,2,3,4,5,6,7 --robots 10
+```
+
+One worker process per card, each with its own model and scheduler. Every robot states its clock (a request every
+`--period-ms`, the chunk due `--budget-ms` after the previous one started); the front admits it onto a card where it
+and the robots already there stay on time, or refuses it and says why. Nothing is configured per card: what a card
+carries is computed from the stage times its worker measured. The guide, with every setting and the measurements
+(8 x A800, one RTX PRO 6000 against the official stacks): [`docs/fleet_admission.md`](../../docs/fleet_admission.md).
+
+Eight A800s (FlashRT's SM 8.0 path, 97 ms per request), drawn-frame robots:
+
+| Robots that ask | Result | On time |
+|---|---|---|
+| 10 on the station's clock (a chunk every 166.7 ms) | 8 placed, one per card; 2 refused | 99.8 % |
+| 18 at half rate | 16 placed, two per card; 2 refused | 100 % |
+| 20 at half rate, `--no-admission` | all taken, three on four of the cards | on those cards 98.6 % |
+| 4 on the station's clock + 9 at half rate, `--placement pack` | 12 placed; 1 refused | 100 % |
+
+One RTX PRO 6000, four robots on the station's clock ask: two are placed (52 ms, 100 % on time), two refused.
 
 ## Results
 

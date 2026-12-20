@@ -145,6 +145,7 @@ tick.
 
 - [`docs/robot_fleet.md`](docs/robot_fleet.md): several robots on one GPU: the stage scheduler (deadlines, shared units), the robot clock, the Ora fleet backend.
 - [`docs/fleet_serving.md`](docs/fleet_serving.md): several clients on one model: what a provider declares (stages, sessions, shared stages) and what Nexus owns; two providers measured.
+- [`docs/fleet_admission.md`](docs/fleet_admission.md): many robots on time: admission, placement over several cards and refusal, from measured stage times; how to run it, every setting, measurements.
 - [`docs/changes.md`](docs/changes.md): compatibility and migration notes.
 - [`docs/serve.md`](docs/serve.md): HTTP transport, Act API, manifest, demo deployment.
 - [`docs/embedded.md`](docs/embedded.md): no-HTTP Python entry for same-process loops.
