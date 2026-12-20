@@ -30,11 +30,13 @@ again. `DeadlinePolicy` orders by a turn's class:
           them.
   IDLE    nobody waits yet (speculative work): runs when nothing else is ready.
 A TEXT or IDLE unit does not start if it would make an *expected* action request miss a deadline it would otherwise
-meet (`fits`). Turns that wait at the same shared unit run it together. When the most urgent turn is at a shared unit
+meet (`fits`). Turns that wait at the same shared unit run it together, as many as their deadlines allow (a wider
+call takes longer). When the most urgent turn is at a shared unit
 and another action turn is one unit short of it (`join_from[name]`), the turn waits for the other to catch up and
-shares the unit if that does not make it late (or it is late anyway) and either the other would be late otherwise or
-the server is loaded (three or more sessions active): sharing then buys GPU time; with two robots the first one is
-simply answered first.
+shares the unit if that does not make it late (or it is late anyway) and one of these holds: the other would be late
+otherwise; the turns take less time in total that way (by the measured unit times: true where the whole request is
+one shared call, false where an observation must run first); the server is loaded (three or more sessions active:
+sharing then buys GPU time).
 
 Another workload replaces the policy and nothing else (rollouts in lock step have no deadlines: their policy runs a
 shared unit when every session waits at it; tests/test_stage_scheduler.py has one).
@@ -155,26 +157,45 @@ class DeadlinePolicy:
         return None, None
 
     def _group(self, sched: "StageScheduler", t: Turn, deadline, heads: list, now: float):
-        """t is the turn to run. At a shared unit: the group to run it with (a tuple), or the turn that should catch
-        up first, or t alone."""
+        """t is the turn to run. At a shared unit: the turn that should catch up first, or the group to run it with
+        (a tuple), or t alone."""
         if t.share is None or t.share not in sched.shared:
             return t
         ready = [h for h, _, _ in heads if h is not t and h.share == t.share]
-        if ready:
-            ready.sort(key=lambda h: (h.klass, h.deadline if h.deadline is not None else h.arrival, h.seq))
-            return (t, *ready[:sched.max_share - 1])
+        ready.sort(key=lambda h: (h.klass, h.deadline if h.deadline is not None else h.arrival, h.seq))
         src = sched.join_from.get(t.share)
-        late = [(dl, h.seq, h) for h, k, dl in heads if h is not t and k == ACTION and h.kind == src]
-        if late:
-            dl_b, _, b = min(late, key=lambda x: x[:2])
+        short = [(dl, h.seq, h) for h, k, dl in heads if h is not t and k == ACTION and h.kind == src]
+        if short and len(ready) + 1 < sched.max_share:
+            dl_b, _, b = min(short, key=lambda x: x[:2])       # one unit short of the shared one: wait for it?
+            n = len(ready) + 2
             e_k, e_j = sched.est.get(t.kind, 0.0), sched.est.get(b.kind, 0.0)
-            joined = now + e_j + sched.shared_est(t.share, 2)          # b catches up, then both together
-            safe = deadline is None or joined <= deadline - self.margin or now + e_k > deadline
-            b_late = now + e_k + e_j + e_k > dl_b - self.margin        # t first, then b's two units
-            if safe and (b_late or sched.active() >= self.loaded):
+            now_w = sched.shared_est(t.share, n - 1) if n > 2 else e_k     # the call without b
+            with_b = e_j + sched.shared_est(t.share, n)                    # b catches up, then all together
+            safe = deadline is None or now + with_b <= deadline - self.margin or now + e_k > deadline
+            b_late = now + now_w + e_j + e_k > dl_b - self.margin          # the others first, then b's two units
+            pays = n * with_b <= n * now_w + e_j + e_k                     # the total time the turns take
+            if safe and (b_late or pays or sched.active() >= self.loaded):
                 sched.stats["joins"] += 1
                 return b
+        if ready:
+            group = (t, *ready[:sched.max_share - 1])
+            k = self._width(sched, group, {h: dl for h, kl, dl in heads if kl == ACTION}, now)
+            return group[:k] if k > 1 else t
         return t
+
+    def _width(self, sched: "StageScheduler", group: tuple, due: dict, now: float) -> int:
+        """How many turns of `group` (the most urgent first) one shared call takes. A wider call takes longer: as
+        many as keep every deadline among them; all of them when the first one is late even alone (the time a wide
+        call saves is then what the others need)."""
+        t, name = group[0], group[0].share
+        first = due.get(t)
+        if first is not None and now + sched.est.get(t.kind, 0.0) > first - self.margin:
+            return len(group)
+        for k in range(len(group), 1, -1):
+            done = now + sched.shared_est(name, k)
+            if all(done <= due[h] - self.margin for h in group[:k] if h in due):
+                return k
+        return 1
 
 
 class StageScheduler:

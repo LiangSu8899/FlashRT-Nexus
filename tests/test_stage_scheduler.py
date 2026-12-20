@@ -339,6 +339,70 @@ class StageSchedulerTest(unittest.TestCase):
         s.run_next()
         self.assertEqual(tr[-1], ("a", "act"))
 
+    def wide(self, s, clock, tr, per_call):
+        """Turns whose only work is a shared unit after a free first step (a stateless model: the whole request is
+        one call); the shared call of n turns takes per_call(n)."""
+        def run(sessions):
+            clock.t += per_call(len(sessions))
+            tr.append(("shared", tuple(sessions)))
+            return ["r"] * len(sessions)
+        s.shared["infer"], s.join_from["infer"], s.max_share = run, "stage", 16
+        for n in range(2, 17):
+            s.est[f"inferx{n}"] = per_call(n)
+        s.est.update(stage=0.0, infer=per_call(1))
+
+        def turn(name):
+            def gen():
+                res = yield Unit("infer", share="infer")
+                if res is None:
+                    clock.t += per_call(1)
+                    tr.append((name, "alone"))
+                return name
+            return gen()
+        return turn
+
+    def test_shared_call_is_no_wider_than_its_deadlines_allow(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.wide(s, clock, tr, lambda n: 0.017 + 0.016 * n)        # 33, 49, 65, 81 ms ... for 1, 2, 3, 4
+        for i in range(8):
+            s.submit(f"s{i}", turn(f"s{i}"), "stage", ACTION, deadline=0.090 if i == 0 else 1.0)
+        drain(s)
+        # s0 is due at 0.090 (0.086 with the margin): a call of 4 ends at 0.081, of 5 at 0.097. The others' free
+        # first steps run first as long as one more turn still fits
+        self.assertEqual(tr, [("shared", ("s0", "s1", "s2", "s3")), ("shared", ("s4", "s5", "s6", "s7"))])
+        self.assertEqual(clock.t, 0.081 + 0.081)
+
+    def test_shared_call_takes_everyone_when_the_first_is_late_anyway(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.wide(s, clock, tr, lambda n: 0.017 + 0.016 * n)
+        for i in range(6):
+            s.submit(f"s{i}", turn(f"s{i}"), "stage", ACTION, deadline=0.020 if i == 0 else 1.0)
+        drain(s)
+        self.assertEqual(tr, [("shared", tuple(f"s{i}" for i in range(6)))])
+
+    def test_turn_runs_alone_when_any_company_would_make_it_late(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.wide(s, clock, tr, lambda n: 0.017 + 0.016 * n)
+        for i in range(3):
+            s.submit(f"s{i}", turn(f"s{i}"), "stage", ACTION, deadline=0.040 if i == 0 else 1.0)
+        drain(s)
+        # s0 alone ends at 0.033 <= 0.036, with one more at 0.049. The other two then take less time together
+        # (2 x 0.049) than one after the other (0.033 + 0.066)
+        self.assertEqual(tr, [("s0", "alone"), ("shared", ("s1", "s2"))])
+
+    def test_two_turns_do_not_wait_for_each_other_when_an_unshared_unit_comes_first(self):
+        s, clock, port = make()
+        tr = []
+        turn = self.shared(s, clock, port, tr)                # observe 0.033, act 0.017, shared act 0.019
+        s.submit("a", turn("a"), "observe", ACTION, deadline=1.0)
+        s.run_next()
+        s.submit("b", turn("b"), "observe", ACTION, deadline=1.0)
+        s.run_next()                                          # together 2 x (0.033 + 0.019), apart 0.017 + 0.067
+        self.assertEqual(tr[-1], ("a", "act"))
+
     def test_shared_unit_takes_at_most_max_share_turns(self):
         s, clock, port = make()
         tr = []
