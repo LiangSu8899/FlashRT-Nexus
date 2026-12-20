@@ -4,14 +4,16 @@ reference station does (measured on its real-time closed loop):
   the observation for chunk k+1 is captured when chunk k starts playing and reaches the model `turnaround` later
   (render, JPEG, transport: ~12 ms); chunk k+1 joins at the boundary, one period after chunk k started;
   underflow: it arrives later than `budget` (340/3 ms) after chunk k started (the executor's lookahead is not ready:
-  the station counts it, the robot keeps moving); stall: it arrives after the boundary (the robot waits, the chunk
-  starts on arrival); after a reasoning turn (text_done) the same frame is sent again, as the official client does.
+  the station counts it, the robot keeps moving); stall: it arrives after the boundary (the robot waits);
+  a chunk that reaches the robot at rest (the first one, one after a stall or a reasoning turn) starts playing
+  `startup` later (~37 ms) while the next observation is captured at once;
+  after a reasoning turn (text_done) the same frame is sent again, as the official client does.
 
 Observations: recorded streams (--obs FILE ...: MsgPack objects, first {prompt, shapes, decode}, then one
 {images: [JPEG bytes per camera], state} per chunk) or, without --obs, drawn frames that change every chunk.
 
 usage: robots.py --url ws://127.0.0.1:23171 [--url ...] --clients N [--obs FILE ...] --chunks 120 --out DIR
-       [--stagger 1.0] [--period-ms 166.667] [--budget-ms 113.333] [--turnaround-ms 12]
+       [--stagger 1.0] [--period-ms 166.667] [--budget-ms 113.333] [--turnaround-ms 12] [--startup-ms 37]
        (client i uses url i % len(urls), stream i % len(obs))"""
 import argparse, asyncio, json, math, statistics as S, time, uuid
 from pathlib import Path
@@ -57,10 +59,11 @@ def drawn(i, hello, chunks):
 async def robot(i, url, head, frames, a, t_zero, out):
     await asyncio.sleep(i * a.stagger)
     period, budget, turn = a.period_ms / 1e3, a.budget_ms / 1e3, a.turnaround_ms / 1e3
+    startup = a.startup_ms / 1e3
     rows = []
     end = "chunk_budget"
     try:
-        await _episode(i, url, head, frames, a, t_zero, rows, period, budget, turn)
+        await _episode(i, url, head, frames, a, t_zero, rows, period, budget, turn, startup)
     except websockets.ConnectionClosedOK:      # the server ends a finished task's session ("task complete")
         end = "task_done"
     except RuntimeError as e:
@@ -69,7 +72,7 @@ async def robot(i, url, head, frames, a, t_zero, out):
     out[i] = dict(client=i, url=url, end=end, reasoning=reasoning, rows=rows)
 
 
-async def _episode(i, url, head, frames, a, t_zero, rows, period, budget, turn):
+async def _episode(i, url, head, frames, a, t_zero, rows, period, budget, turn, startup):
     start_prev, seq = None, 0
     async with websockets.connect(url, max_size=None, open_timeout=120, ping_timeout=120) as ws:
         hello = msgpack.unpackb(await ws.recv(), raw=False)
@@ -104,17 +107,19 @@ async def _episode(i, url, head, frames, a, t_zero, rows, period, budget, turn):
                     if t == "error":
                         raise RuntimeError("error: " + str(m)[:200])
             arrive = time.perf_counter()
+            rest = start_prev is None or arrive > start_prev + period      # no chunk is playing
             if start_prev is None:
-                late, stall, start = 0.0, 0.0, arrive
+                late, stall = 0.0, 0.0
             else:
                 late = max(0.0, arrive - (start_prev + budget))            # the lookahead was not ready
                 stall = max(0.0, arrive - (start_prev + period))           # the robot waited
-                start = max(arrive, start_prev + period)
+            start = arrive + startup if rest else start_prev + period
             rows.append(dict(chunk=k, t=t_req - t_zero, ms=(arrive - t_req) * 1e3, parts=parts, late_ms=late * 1e3,
                              stall_ms=stall * 1e3))
             start_prev = start
-            # the next observation is captured as this chunk starts and reaches the model `turn` later
-            await asyncio.sleep(max(0.0, start + turn - time.perf_counter()))
+            # the next observation is captured as this chunk starts (at once by a robot at rest) and reaches the
+            # model `turn` later
+            await asyncio.sleep(max(0.0, (arrive if rest else start) + turn - time.perf_counter()))
         try:
             await mpk("close_episode")
         except Exception:
@@ -135,6 +140,7 @@ async def main():
     ap.add_argument("--period-ms", type=float, default=1000 * 5 / 30)
     ap.add_argument("--budget-ms", type=float, default=340 / 3)
     ap.add_argument("--turnaround-ms", type=float, default=12.0)
+    ap.add_argument("--startup-ms", type=float, default=37.0)
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     streams = [load(p) for p in a.obs]

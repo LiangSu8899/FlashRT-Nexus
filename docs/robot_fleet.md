@@ -16,7 +16,9 @@ A robot that plays action chunks is not a request queue.
   which leaves about 100 ms at the server. A later chunk is counted as an underflow; a chunk that comes after the
   previous one ended makes the robot wait.
 - **Some chunks have no deadline**, and they set the phase. The first chunk of an episode and the chunk after the
-  robot stopped to reason start on arrival; every later request follows that moment on the period.
+  robot stopped to reason reach a robot at rest: it captures its next observation at once, starts playing the chunk
+  about 37 ms later, and every later request follows that start on the period (the second request comes 204 ms
+  after the first, the others 167 ms apart).
 - **A request is a few units of known length.** For Ora on an RTX PRO 6000: observe (cameras, vision tower, prefill,
   route) 33 ms, action tokens 17 ms, one verify round of a reasoning turn 8 ms. Between units the episode state is
   consistent.
@@ -77,12 +79,20 @@ dozen lines).
 
 ## Robot clock
 
-`next_arrival(prev_arrival, delivered, period, turnaround)` predicts a robot's next request for `expect`.
-`place_phase(now, others, period, service, max_hold)` returns how long to hold a chunk that has no deadline so that
-the robot's later requests fall between the other robots' (two robots whose arrivals are closer than one request's
-service time make one of them wait every period). `others` is a time on each other robot's request grid: the backend
-keeps one for every robot that plays chunks, also while that robot's request is being served (it is then no longer
-"expected", and a phase placed without it lands on it and stays there).
+`flashrt_nexus/robot_clock.py` is the model of the station's timing that the backend plans with:
+
+- `next_arrival(prev_arrival, delivered, period, turnaround, startup=0)` predicts a robot's next request for
+  `expect`; `rested(...)` tells whether a chunk came after the previous one had ended (the robot waited).
+- `rest_grid(delivered, turnaround, startup)`: a chunk delivered to a robot at rest. Its next request arrives
+  `turnaround` later; the requests after that lie on the grid `delivered + startup + turnaround` + k periods.
+- `place_phase(now, others, period, service, max_hold)` returns how long to hold a chunk that has no deadline so
+  that the robot's later requests fall between the other robots' (two robots whose arrivals are closer than one
+  request's service time make one of them wait every period). `others` is a time on each other robot's request
+  grid: the backend keeps one for every robot that plays chunks, also while that robot's request is being served
+  (it is then no longer "expected", and a phase placed without it lands on it and stays there).
+
+The backend measures `turnaround` and `startup` per robot (the first and the second request after every chunk
+played from rest) and starts from 12 and 37 ms.
 
 ## Ora fleet backend
 
