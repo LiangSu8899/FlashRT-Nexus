@@ -24,6 +24,7 @@ The wire protocol, admission, cameras and contract fields are the official serve
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import time
 
@@ -34,7 +35,7 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
                                              StreamingChat, StreamingObservation)
 
 from flashrt_nexus.robot_clock import next_arrival, place_phase
-from flashrt_nexus.stage_scheduler import ACTION, IDLE, TEXT, StageScheduler, Unit
+from flashrt_nexus.stage_scheduler import ACTION, IDLE, TEXT, Cancelled, DeadlinePolicy, StageScheduler, Unit
 
 if __package__:
     from .session import VisionCandidate, _same_observation
@@ -42,6 +43,7 @@ else:   # run as a file
     from session import VisionCandidate, _same_observation
 
 _DONE = object()
+_LOG = logging.getLogger(__name__)
 
 
 class OraFleetSession:
@@ -55,8 +57,11 @@ class OraFleetSession:
         self.waiting = True          # the robot is not playing a chunk (episode start, after a reasoning turn)
         self.turnaround = backend.turnaround   # a chunk reaching the robot -> its next observation here (measured)
         self.released = None         # when the last chunk without a deadline went out
+        self.beat = None             # a time on this robot's request grid (one period apart) while it plays chunks
         self.spec = None             # a finished speculative turn: (observation, capsule, route, result, ...)
-        self.spec_turn = None        # ... and its turn in the scheduler
+        self.spec_turn = None        # ... its turn in the scheduler
+        self.spec_obs = None         # ... and the observation it predicts
+        self.failed = None           # a rollback failed: the episode state is unknown until reset
         self.stats = dict(requests=0, late=0, held_ms=0.0, spec_hits=0, spec_misses=0, spec_text=0, spec_cancelled=0)
 
     # ------------------------------------------------------------------------------------------ official protocol
@@ -73,13 +78,15 @@ class OraFleetSession:
         # a waiting robot has no chunk due: its turn is not an action deadline for the others to yield to, but it
         # is served before reasoning rounds (TEXT turns are ordered least recently run first)
         waiting = self.waiting
+        if not waiting:
+            self.beat = arrival
         st, self.spec_turn, turn = self.spec_turn, None, None
         if st is not None and sched.finished(st):
             if self.spec is not None and _same_observation(observation, self.spec[0]):
                 self._take_spec(observation, q.put_nowait)      # the predicted turn is done: nothing to schedule
                 q.put_nowait(_DONE)
                 turn = st
-        elif st is not None and not _same_observation(observation, st.predicted):
+        elif st is not None and not _same_observation(observation, self.spec_obs):
             sched.cancel(st)             # not the predicted frame: undo it before this request's turn
             self.stats["spec_cancelled"] += 1
         if turn is None:                 # (behind a predicted turn still in flight: it gets this turn's class)
@@ -92,49 +99,52 @@ class OraFleetSession:
                 break
             if isinstance(ev, BackendActionResult):
                 now = sched.clock()
-                if waiting:      # no deadline: choose this robot's phase among the others' expected arrivals
-                    hold = place_phase(now + self.turnaround, sched.expected(self.slot), b.period, sched.service(),
-                                       b.phase_hold)
+                if waiting:      # no deadline: choose this robot's phase among the other robots' request grids
+                    hold = place_phase(now + self.turnaround, b.beats(self), b.period, sched.service(), b.phase_hold)
                     if hold > 0:
                         await asyncio.sleep(hold)
                         self.stats["held_ms"] += hold * 1e3
                     self.released = sched.clock()
-                    sched.expect(self.slot, self.released + self.turnaround)   # it starts this chunk on arrival
+                    self.beat = self.released + self.turnaround
+                    sched.expect(self.slot, self.beat)             # it starts this chunk on arrival
                 else:
                     self.stats["late"] += now - arrival > b.budget
                     sched.expect(self.slot, next_arrival(arrival, now, b.period, self.turnaround))
                 self.waiting = False
             elif isinstance(ev, BackendRouteEvent) and ev.route == Route.TEXT:
                 self.waiting = True          # a reasoning turn: the robot stops until the next chunk
+                self.beat = None
             yield ev
         if turn.error is not None and turn is not st:
             raise turn.error
         if self.waiting and not self.closed:
             sched.expect(self.slot, sched.clock() + 0.002)            # the same frame comes again at once
             if b.speculate and turn is not st and turn.result == "text":
+                self.spec_obs = observation
                 self.spec_turn = sched.submit(self.slot, self._spec(observation), "observe", IDLE)
-                self.spec_turn.predicted = observation
 
     async def infer_chat(self, chat: StreamingChat):
         raise NotImplementedError("operator chat is not served by the native backend")
         yield  # pragma: no cover
 
     async def reset(self) -> None:
+        self.beat = None
         await asyncio.get_running_loop().run_in_executor(None, self.b.sched.call, self.slot, self._reset)
 
     async def close(self) -> None:
         if not self.closed:
             self.closed = True
+            self.beat = None
             if self.spec_turn is not None:
                 self.b.sched.cancel(self.spec_turn)
             # after the session's queued turns: the slot is free only once nothing of this episode runs
             await asyncio.get_running_loop().run_in_executor(None, self.b.sched.call, self.slot, lambda: None)
-            self.b.release(self.slot)
+            self.b.release(self)
 
     # ------------------------------------------------------------------------------------------ worker thread
     def _reset(self):
         # the session's earlier turns are done (turn order): a finished prediction belongs to the old episode
-        self.spec = self.spec_turn = None
+        self.spec = self.spec_turn = self.spec_obs = self.failed = None
         self.m.reset_session(seed=self.b.seed_of(self.ctx))
         self.vision.clear()
         self.physical = 0
@@ -169,9 +179,19 @@ class OraFleetSession:
         return None
         yield  # pragma: no cover
 
+    def _rollback(self, cap):
+        """Back to the turn boundary. If that fails nothing runs on this episode until it is reset."""
+        try:
+            self.m.restore(cap)
+        except BaseException as e:
+            self.failed = e
+            raise
+
     def _spec(self, obs: StreamingObservation):
         """The turn of the frame the client is about to send again, ahead of it, under a capsule."""
         m = self.m
+        if self.failed is not None:
+            return
         t0 = time.perf_counter()
         cap = m.capsule()
         try:
@@ -180,7 +200,7 @@ class OraFleetSession:
             route = m.observe(obs.images, obs.state, timing=tm, reuse_vision=True)
             if not m.L.is_action(route):
                 self.stats["spec_text"] += 1
-                m.restore(cap)
+                self._rollback(cap)
                 return
             res = yield Unit("act", share=self.b.share)
             if res is None:
@@ -191,18 +211,23 @@ class OraFleetSession:
                 yield Unit("tail")
                 m.act_finish()
             self.spec = (obs, cap, route, r, tm, used, m.sampling_state(), (time.perf_counter() - t0) * 1e3,
-                         m.turn_rows)
-        except BaseException:        # cancelled (another frame came) or failed: back to the turn boundary
-            m.restore(cap)
+                         m.turn_rows, int(m.preserved_len), m.t_base)
+        except GeneratorExit:        # the scheduler is gone: no session is bound, nothing to undo
             raise
+        except BaseException as e:   # cancelled (another frame came) or failed: back to the turn boundary
+            if not isinstance(e, Cancelled):
+                _LOG.warning("Ora speculative turn failed, reverting to the last turn boundary", exc_info=True)
+            self._rollback(cap)
+            if isinstance(e, Cancelled):
+                raise
 
     def _take_spec(self, obs: StreamingObservation, emit) -> bool:
         if self.spec is None:
             return False
-        pred, cap, route, r, tm, used, nxt, spec_ms, rows = self.spec
+        pred, cap, route, r, tm, used, nxt, spec_ms, rows, resident, t_base = self.spec
         self.spec = None
         if not _same_observation(obs, pred):
-            self.m.restore(cap)                   # the prediction was wrong: back to the turn boundary
+            self._rollback(cap)                   # the prediction was wrong: back to the turn boundary
             self.stats["spec_misses"] += 1
             return False
         self.stats["spec_hits"] += 1
@@ -212,13 +237,15 @@ class OraFleetSession:
                       action_ms=tm["action_ms"], decode_ms=tm["fsq_ms"], speculated_ms=spec_ms, speculative=1.0,
                       graph_ms=0.0, vision_reused=1.0, total_ms=0.0)
         emit(BackendActionResult(token_ids=tuple(r.tokens), actions=r.actions, timing=timing))
-        self._debug(emit, r, used, nxt, 0.0, True)
+        self._debug(emit, r, used, nxt, 0.0, True, resident, t_base)   # (may run off the worker: no model state)
         return True
 
     def _turn(self, obs: StreamingObservation, emit):
         """One request as units (the scheduler binds the model to this session before each)."""
         m, L = self.m, self.m.L
         t0 = time.perf_counter()
+        if self.failed is not None:
+            raise self.failed
         if self._take_spec(obs, emit):
             return "action"
         if obs.text_temperature not in (None, 0, 0.0):
@@ -304,11 +331,14 @@ class OraFleetBackend:
         self.turnaround = turnaround_ms / 1e3
         self.speculate = speculate
         self.log_text = log_text
-        self.sched = StageScheduler(model, budget_ms=budget_ms,
-                                    estimates={"observe": 0.034, "act": 0.017, "round": 0.008, "think_end": 0.004})
+        # first estimates (RTX PRO 6000); the scheduler replaces them with what it measures
+        self.sched = StageScheduler(model, DeadlinePolicy(budget_ms=budget_ms),
+                                    estimates={"observe": 0.034, "act": 0.017, "actx2": 0.019, "actx3": 0.021,
+                                               "actx4": 0.023, "round": 0.008, "think_end": 0.004, "tail": 0.004})
         self.sched.request_kinds = ("observe", "act")
         self.free = [model.new_session(seed=0) for _ in range(robots)]
         self.sessions = list(self.free)
+        self.live: list = []                      # the open episodes
         self.robots = robots
         # action turns of 2..4 robots in shared weight passes
         self.share = "act" if batch and robots > 1 and getattr(model, "batch_ok", lambda n: False)(2) else None
@@ -349,9 +379,16 @@ class OraFleetBackend:
         if not self.free:
             raise RuntimeError(f"all {self.robots} sessions are in use")
         s = OraFleetSession(self, context, self.free.pop())
+        self.live.append(s)
         await s.reset()
         return s
 
-    def release(self, slot):
-        self.sched.forget(slot)
-        self.free.append(slot)
+    def release(self, session: OraFleetSession):
+        self.live.remove(session)
+        self.sched.forget(session.slot)
+        self.free.append(session.slot)
+
+    def beats(self, but: OraFleetSession) -> list:
+        """A time on the request grid of every other robot that plays chunks. Its requests come one period apart,
+        also the one that is being served right now (the scheduler's expected arrivals do not have that one)."""
+        return [s.beat for s in self.live if s is not but and s.beat is not None]

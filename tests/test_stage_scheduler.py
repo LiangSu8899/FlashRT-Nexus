@@ -60,6 +60,17 @@ def drain(s):
         pass
 
 
+class LockStep:
+    """Another policy on the same mechanism: rollouts in lock step. No deadlines; the session furthest behind runs
+    until every session waits at the shared unit, which then runs for all of them."""
+
+    def pick(self, sched, heads, now):
+        behind = [t for t, _, _ in heads if t.share is None]
+        if behind:
+            return min(behind, key=lambda t: (len(t.units), t.seq)), None
+        return (tuple(t for t, _, _ in heads)[:sched.max_share] or None), None
+
+
 class StageSchedulerTest(unittest.TestCase):
     def test_earliest_deadline_first_and_session_binding(self):
         s, clock, port = make()
@@ -340,6 +351,29 @@ class StageSchedulerTest(unittest.TestCase):
         groups = [x[1] for x in tr if x[0] == "shared"]
         self.assertTrue(all(len(g) <= 4 for g in groups))
         self.assertEqual(sum(len(g) for g in groups) + sum(1 for x in tr if x[1:] == ("act",)), 6)
+
+    def test_another_policy_replaces_the_deadline_policy(self):
+        s, clock, port = make(policy=LockStep())
+        tr = []
+        turn = self.shared(s, clock, port, tr)
+        turns = [s.submit(n, turn(n), "observe", IDLE) for n in "abc"]
+        drain(s)
+        self.assertEqual(tr[:4], [("a", "observe"), ("b", "observe"), ("c", "observe"), ("shared", ("a", "b", "c"))])
+        self.assertEqual([t.result for t in turns], ["r-a", "r-b", "r-c"])
+        self.assertEqual((s.stats["shared"], s.stats["shared_turns"]), (1, 3))
+
+    def test_cancelled_turn_is_undone_whatever_the_policy(self):
+        s, clock, port = make(policy=LockStep())
+        tr = []
+        turn = self.shared(s, clock, port, tr)
+        ta = s.submit("a", turn("a"), "observe", IDLE)
+        tb = s.submit("b", turn("b"), "observe", IDLE)
+        s.run_next()                                          # a's observe
+        s.cancel(ta)
+        drain(s)
+        self.assertTrue(ta.done and ta.result is None)
+        self.assertEqual(tb.result, "r-b")
+        self.assertEqual([x for x in tr if x[0] == "a"], [("a", "observe")])
 
     def test_failing_shared_unit_fails_its_turns(self):
         s, clock, port = make()

@@ -152,12 +152,15 @@ async def main():
     act = [p[1] for r in foll for p in r["parts"] if p[0] == "action" and len(r["parts"]) == 1]
     think = [r["ms"] for r in foll if len(r["parts"]) > 1]
     late = [r for r in foll if r["late_ms"] > 0]
+    plain = [r for r in foll if len(r["parts"]) == 1]          # a chunk with reasoning is late with any server
+    plain_ok = 100 * (1 - sum(1 for r in plain if r["late_ms"] > 0) / max(1, len(plain)))
     stall = [r for r in foll if r["stall_ms"] > 0]
     stalled = sum(r["stall_ms"] for r in stall) / 1e3
     print(f"clients {a.clients}: chunks {len(rows)} | action request p50 {S.median(act):.1f} p95 {pct(act, 95):.1f} "
           f"p99 {pct(act, 99):.1f} max {max(act):.1f} | chunk with reasoning n={len(think)} "
           f"p50 {S.median(think) if think else float('nan'):.1f} p90 {pct(think, 90):.1f} | "
-          f"on time {100 * (1 - len(late) / max(1, len(foll))):.1f}% (underflows {len(late)}) | "
+          f"on time {100 * (1 - len(late) / max(1, len(foll))):.1f}% (underflows {len(late)}; without the "
+          f"reasoning chunks {plain_ok:.1f}%) | "
           f"stalls {len(stall)} ({stalled:.2f} s, worst {max([r['stall_ms'] for r in stall], default=0):.0f} ms) | "
           f"ends {sorted(set(o['end'] for o in out.values()))}", flush=True)
 
