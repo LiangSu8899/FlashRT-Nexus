@@ -8,9 +8,10 @@ reasoning turn at a time -- and the scheduler decides between units which robot'
   * action requests by earliest deadline (the station needs the next chunk 340/3 ms after the previous one started,
     ~100 ms after the request arrives here);
   * a reasoning turn runs one round at a time, so another robot's action request waits for at most one unit;
-  * the first chunk of an episode and the chunk after a reasoning turn have no deadline (the robot is waiting): they may
-    be held a little so that this robot's requests, which follow the chunk on a fixed period, fall between the other
-    robots' (`place_phase`);
+  * the first chunk of an episode and the chunk after a reasoning turn have no deadline (the robot is at rest): they
+    may be held a little so that this robot's requests, which follow the chunk on a fixed period, fall between the
+    other robots' (`place_phase`; the robot's turnaround and the startup of a chunk played from rest are measured
+    per robot);
   * action turns that wait at the same time share their weight passes (`OraRtx.act_batch`: one row per robot, the
     bits of a turn run alone), and a turn waits for another robot's observation to finish when that robot would
     otherwise be late; each robot's tail rows then run as idle work of its own session;
@@ -34,7 +35,7 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
                                              BackendTaskDoneEvent, BackendTextDeltaEvent, EpisodeContext, Route,
                                              StreamingChat, StreamingObservation)
 
-from flashrt_nexus.robot_clock import next_arrival, place_phase
+from flashrt_nexus.robot_clock import next_arrival, place_phase, rest_grid, rested
 from flashrt_nexus.stage_scheduler import ACTION, IDLE, TEXT, Cancelled, DeadlinePolicy, StageScheduler, Unit
 
 if __package__:
@@ -56,7 +57,10 @@ class OraFleetSession:
         self.closed = False
         self.waiting = True          # the robot is not playing a chunk (episode start, after a reasoning turn)
         self.turnaround = backend.turnaround   # a chunk reaching the robot -> its next observation here (measured)
-        self.released = None         # when the last chunk without a deadline went out
+        self.startup = backend.startup         # a robot at rest: chunk arrives -> it starts playing (measured)
+        self.rest_at = None          # a chunk went out to the robot at rest at this time (its next request is due)
+        self.rest_sure = False       # ... and the robot was at rest for certain (the chunk had no deadline)
+        self.rest_req = None         # the first request after that chunk came at this time
         self.beat = None             # a time on this robot's request grid (one period apart) while it plays chunks
         self.spec = None             # a finished speculative turn: (observation, capsule, route, result, ...)
         self.spec_turn = None        # ... its turn in the scheduler
@@ -71,15 +75,24 @@ class OraFleetSession:
         q: asyncio.Queue = asyncio.Queue()
         emit = lambda ev: loop.call_soon_threadsafe(q.put_nowait, ev)
         arrival = sched.clock()
-        if self.released is not None:      # the robot started that chunk on arrival: this is its turnaround
-            if 0 < arrival - self.released < 0.1:
-                self.turnaround = 0.8 * self.turnaround + 0.2 * (arrival - self.released)
-            self.released = None
         # a waiting robot has no chunk due: its turn is not an action deadline for the others to yield to, but it
         # is served before reasoning rounds (TEXT turns are ordered least recently run first)
         waiting = self.waiting
+        first = False                      # the first request after a chunk the robot plays from rest
         if not waiting:
-            self.beat = arrival
+            if self.rest_at is not None and 0 < arrival - self.rest_at < 0.1:
+                first, self.rest_req = True, arrival       # captured as that chunk arrived: not on the grid yet
+                if self.rest_sure:
+                    self.turnaround = 0.8 * self.turnaround + 0.2 * (arrival - self.rest_at)
+            else:
+                if self.rest_req is not None:              # the second one: a period and the chunk's startup later
+                    x = arrival - self.rest_req - b.period
+                    if 0 <= x < 0.08:
+                        self.startup = 0.8 * self.startup + 0.2 * x
+                self.rest_req = None
+                self.beat = arrival
+        self.rest_at = None
+        due = arrival + b.budget + (self.startup if first else 0.0)    # (that chunk started playing later)
         st, self.spec_turn, turn = self.spec_turn, None, None
         if st is not None and sched.finished(st):
             if self.spec is not None and _same_observation(observation, self.spec[0]):
@@ -90,8 +103,9 @@ class OraFleetSession:
             sched.cancel(st)             # not the predicted frame: undo it before this request's turn
             self.stats["spec_cancelled"] += 1
         if turn is None:                 # (behind a predicted turn still in flight: it gets this turn's class)
-            turn = sched.submit(self.slot, self._turn(observation, emit), "observe", TEXT if waiting else ACTION,
-                                None if waiting else arrival + b.budget, on_done=lambda t: emit(_DONE))
+            turn = sched.submit(self.slot, self._turn(observation, emit), "observe_rest" if waiting else "observe",
+                                TEXT if waiting else ACTION, None if waiting else due,
+                                on_done=lambda t: emit(_DONE))
         self.stats["requests"] += 1
         while True:
             ev = await q.get()
@@ -100,20 +114,26 @@ class OraFleetSession:
             if isinstance(ev, BackendActionResult):
                 now = sched.clock()
                 if waiting:      # no deadline: choose this robot's phase among the other robots' request grids
-                    hold = place_phase(now + self.turnaround, b.beats(self), b.period, sched.service(), b.phase_hold)
+                    hold = place_phase(rest_grid(now, self.turnaround, self.startup)[1], b.beats(self), b.period,
+                                       sched.service(), b.phase_hold)
                     if hold > 0:
                         await asyncio.sleep(hold)
                         self.stats["held_ms"] += hold * 1e3
-                    self.released = sched.clock()
-                    self.beat = self.released + self.turnaround
-                    sched.expect(self.slot, self.beat)             # it starts this chunk on arrival
+                        ev.timing["held_ms"] = hold * 1e3
+                    self.rest_at, self.rest_sure = sched.clock(), True
+                    nxt, self.beat = rest_grid(self.rest_at, self.turnaround, self.startup)
                 else:
-                    self.stats["late"] += now - arrival > b.budget
-                    sched.expect(self.slot, next_arrival(arrival, now, b.period, self.turnaround))
+                    self.stats["late"] += now > due
+                    startup = self.startup if first else 0.0
+                    nxt = next_arrival(arrival, now, b.period, self.turnaround, startup)
+                    if rested(arrival, now, b.period, self.turnaround, startup):   # it came after the chunk before
+                        self.rest_at, self.rest_sure = now, False                  # had ended: the robot waited
+                        self.beat = rest_grid(now, self.turnaround, self.startup)[1]
+                sched.expect(self.slot, nxt)
                 self.waiting = False
             elif isinstance(ev, BackendRouteEvent) and ev.route == Route.TEXT:
                 self.waiting = True          # a reasoning turn: the robot stops until the next chunk
-                self.beat = None
+                self.beat = self.rest_req = None
             yield ev
         if turn.error is not None and turn is not st:
             raise turn.error
@@ -121,14 +141,14 @@ class OraFleetSession:
             sched.expect(self.slot, sched.clock() + 0.002)            # the same frame comes again at once
             if b.speculate and turn is not st and turn.result == "text":
                 self.spec_obs = observation
-                self.spec_turn = sched.submit(self.slot, self._spec(observation), "observe", IDLE)
+                self.spec_turn = sched.submit(self.slot, self._spec(observation), "observe_ahead", IDLE)
 
     async def infer_chat(self, chat: StreamingChat):
         raise NotImplementedError("operator chat is not served by the native backend")
         yield  # pragma: no cover
 
     async def reset(self) -> None:
-        self.beat = None
+        self.beat = self.rest_at = self.rest_req = None
         await asyncio.get_running_loop().run_in_executor(None, self.b.sched.call, self.slot, self._reset)
 
     async def close(self) -> None:
@@ -322,19 +342,24 @@ class OraFleetBackend:
     supports_decode_options_override = True   # per-observation action T / top-k; text is greedy (T = 0 only)
 
     def __init__(self, model, robots: int = 2, budget_ms: float = 100.0, period_ms: float = 1000 * 5 / 30,
-                 phase_hold_ms: float = 60.0, turnaround_ms: float = 12.0, speculate: bool = True,
-                 batch: bool = True, log_text: bool = True):
+                 phase_hold_ms: float = 60.0, turnaround_ms: float = 12.0, startup_ms: float = 37.0,
+                 speculate: bool = True, batch: bool = True, log_text: bool = True):
         """budget_ms: an action chunk is due this long after its request arrives here (the reference station needs
-        it 340/3 ms after the previous chunk started; the observation takes ~12 ms from there to here)."""
+        it 340/3 ms after the previous chunk started; the observation takes ~12 ms from there to here).
+        turnaround_ms, startup_ms: first values of a robot's clock (flashrt_nexus/robot_clock.py), measured per
+        robot from then on."""
         self.m = model
         self.budget, self.period, self.phase_hold = budget_ms / 1e3, period_ms / 1e3, phase_hold_ms / 1e3
-        self.turnaround = turnaround_ms / 1e3
+        self.turnaround, self.startup = turnaround_ms / 1e3, startup_ms / 1e3
         self.speculate = speculate
         self.log_text = log_text
-        # first estimates (RTX PRO 6000); the scheduler replaces them with what it measures
+        # first estimates (RTX PRO 6000); the scheduler replaces them with what it measures. The observation of a
+        # robot that plays chunks, of one at rest (an episode's opening turn with the prompt, the frame sent again
+        # after reasoning) and of a speculative turn (tower output reused) take different times: three unit kinds
         self.sched = StageScheduler(model, DeadlinePolicy(budget_ms=budget_ms),
-                                    estimates={"observe": 0.034, "act": 0.017, "actx2": 0.019, "actx3": 0.021,
-                                               "actx4": 0.023, "round": 0.008, "think_end": 0.004, "tail": 0.004})
+                                    estimates={"observe": 0.034, "observe_rest": 0.034, "observe_ahead": 0.024,
+                                               "act": 0.017, "actx2": 0.019, "actx3": 0.021, "actx4": 0.023,
+                                               "round": 0.008, "think_end": 0.004, "tail": 0.004})
         self.sched.request_kinds = ("observe", "act")
         self.free = [model.new_session(seed=0) for _ in range(robots)]
         self.sessions = list(self.free)

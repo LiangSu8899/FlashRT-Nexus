@@ -33,6 +33,10 @@ class Ev:
     def route(self):
         return self.args[0]
 
+    @property
+    def timing(self):
+        return self.kw["timing"]
+
 
 def _event(kind):
     return type(kind, (Ev,), {"__init__": lambda self, *a, **k: Ev.__init__(self, kind, a, k)})
@@ -80,7 +84,7 @@ class FakeModel:
         self.L = SimpleNamespace(is_action=lambda r: r == "action", done="done", horizon=5,
                                  tok=SimpleNamespace(decode=lambda ids, skip_special_tokens: "x" * len(ids)))
         self.t_base, self.turn_rows, self.gate = 0.05, 1, None
-        self.fail_act = self.fail_restore = None
+        self.fail_act = self.fail_restore = self.hook = None
 
     def new_session(self, seed=None):
         return Slot(observed=0, acted=0, rounds=0, name=None, rng=seed)
@@ -115,6 +119,8 @@ class FakeModel:
         s = self.active
         if self.gate is not None:
             self.gate.wait(5)
+        if self.hook is not None:
+            self.hook()
         timing.update(vision_ms=0, prefill_ms=0, route_ms=0)
         s["observed"] += 1
         self.log.append((s["name"], "observe", int(images[0][0])))
@@ -164,6 +170,17 @@ class FakeModel:
 
     def finish_done(self):
         pass
+
+
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+P = 1 / 6
 
 
 class FleetTest(unittest.IsolatedAsyncioTestCase):
@@ -367,6 +384,38 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(a.beat)
         await b.close()
         self.assertEqual(self.b.beats(a), [])
+
+    async def test_requests_after_a_chunk_played_from_rest(self):
+        (a,) = await self.start(lambda s: "action", robots=1, speculate=False, turnaround_ms=12, startup_ms=37)
+        clock = self.b.sched.clock = Clock(100.0)
+        await self.infer(a, obs(1))                         # the first chunk reaches a robot at rest
+        self.assertAlmostEqual(self.b.sched.expected()[0], 100.012)    # its next observation is captured at once
+        self.assertAlmostEqual(a.beat, 100.049)                        # the chunk starts 37 ms later: the grid
+        clock.t = 100.020
+        await self.infer(a, obs(2))                         # that request: the turnaround is measured ...
+        self.assertAlmostEqual(a.turnaround, 0.8 * 0.012 + 0.2 * 0.020)
+        self.assertAlmostEqual(a.beat, 100.049)                        # ... and it is not on the grid
+        self.assertAlmostEqual(self.b.sched.expected()[0], 100.020 + P + 0.037)
+        clock.t = 100.020 + P + 0.045
+        await self.infer(a, obs(3))                         # the next one: a period and the startup later
+        self.assertAlmostEqual(a.startup, 0.8 * 0.037 + 0.2 * 0.045)
+        self.assertAlmostEqual(a.beat, clock.t)
+        self.assertAlmostEqual(self.b.sched.expected()[0], clock.t + P)
+        self.assertEqual(a.stats["late"], 0)
+
+    async def test_chunk_that_comes_after_the_previous_one_ended_starts_from_rest(self):
+        (a,) = await self.start(lambda s: "action", robots=1, speculate=False)
+        clock = self.b.sched.clock = Clock(100.0)
+        for t, v in ((100.0, 1), (100.02, 2), (100.25, 3)):
+            clock.t = t
+            await self.infer(a, obs(v))                     # the robot plays chunks
+        clock.t = 100.25 + P
+        self.m.hook = lambda: setattr(clock, "t", clock.t + 0.2)       # this request takes 200 ms: the robot waits
+        await self.infer(a, obs(4))
+        done = 100.25 + P + 0.2
+        self.assertEqual(a.stats["late"], 1)
+        self.assertAlmostEqual(self.b.sched.expected()[0], done + a.turnaround)
+        self.assertAlmostEqual(a.beat, done + a.turnaround + a.startup)
 
     async def test_reasoning_robot_has_no_phase(self):
         a, b = await self.start(lambda s: "text" if (s["name"], s["observed"]) == ("b", 2) else "action",
