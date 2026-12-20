@@ -17,6 +17,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import flashrt_nexus.fleet  # noqa: E402,F401  (before load(): a module first imported inside patch.dict is dropped again)
+
 
 class Route(enum.Enum):
     ACTION = "action"
@@ -52,14 +54,14 @@ def load():
             "ora.inference.streaming.backend": stub}
     with patch.dict(sys.modules, mods):
         out = []
-        for name in ("session", "fleet"):
+        for name in ("session", "provider", "fleet"):
             spec = importlib.util.spec_from_file_location(name, ROOT / "examples" / "ora_robot" / f"{name}.py")
             mod = importlib.util.module_from_spec(spec)
             sys.modules[name] = mod
             spec.loader.exec_module(mod)
             out.append(mod)
-        del sys.modules["session"], sys.modules["fleet"]
-    return out[1]
+        del sys.modules["session"], sys.modules["provider"], sys.modules["fleet"]
+    return out[2]
 
 
 fleet = load()
@@ -385,7 +387,7 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         await tb
         self.m.gate = None
         seen = []
-        with patch.object(fleet, "place_phase", lambda now, others, *rest: seen.append(list(others)) or 0.0):
+        with patch("flashrt_nexus.fleet.place_phase", lambda now, others, *rest: seen.append(list(others)) or 0.0):
             await self.infer(a, obs(3))                     # a's first chunk has no deadline: its phase is chosen
         self.assertEqual(seen, [[b.beat]])
         self.assertIsNotNone(a.beat)
@@ -499,6 +501,22 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((len(self.b.free), self.b.live), (1, [a]))
         self.m.reset_gate = None
         await self.b.open_session(SimpleNamespace(prompt="t", seed=1))
+
+    async def test_the_action_goes_out_before_anything_waits_for_the_device(self):
+        from flashrt_nexus.stage_scheduler import Unit
+        m, order = FakeModel(lambda s: "action"), []
+        read = m.sampling_state
+        m.sampling_state = lambda: order.append("read") or read()      # (the real one waits for the device)
+        s = m.new_session()
+        s["name"] = "a"
+        m.activate(s)
+        gen = fleet.OraProvider(m, 1).turn(SimpleNamespace(unit=lambda name, klass=None: Unit(name, klass)),
+                                           fleet.OraClient("task"), (np.array([1]),), np.array([1]),
+                                           lambda kind, **f: order.append(kind))
+        self.assertEqual((next(gen).kind, order), ("act", ["route", "read"]))     # observe ran; the action stage is next
+        with self.assertRaises(StopIteration):
+            gen.send(None)                                  # alone: act(), whose last rows are still running
+        self.assertEqual(order[2:], ["action", "read", "debug"])
 
     async def test_close_frees_the_session(self):
         (a,) = await self.start(lambda s: "action", robots=1, speculate=False)
