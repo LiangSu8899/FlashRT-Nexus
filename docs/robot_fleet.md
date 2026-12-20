@@ -1,8 +1,10 @@
 # Robot fleets (stage scheduler)
 
 Several robots served by one policy on one GPU. Reference implementation: `flashrt_nexus/stage_scheduler.py`
-(model-agnostic: the scheduling mechanism and a deadline policy), `flashrt_nexus/robot_clock.py`; example backend
-for Ora behind the official streaming server: `examples/ora_robot/fleet.py`.
+(model-agnostic: the scheduling mechanism and a deadline policy), `flashrt_nexus/robot_clock.py`,
+`flashrt_nexus/fleet.py` (sessions, leases, client clocks); the contract between a model provider and these is
+[`fleet_serving.md`](fleet_serving.md). This page is the scheduler, the robot's clock and the Ora example behind the
+official streaming server (`examples/ora_robot`: `provider.py` is the model side, `fleet.py` the protocol).
 
 ## The workload
 
@@ -30,11 +32,12 @@ A robot that plays action chunks is not a request queue.
 
 | Layer | Knows | Does not know |
 |---|---|---|
-| model frontend (`SessionPort`: FlashRT `OraRtx` sessions) | its episode state, how to bind the model to a session, the units of a turn, how to run a unit for several sessions | deadlines, protocols |
+| provider (`examples/ora_robot/provider.py` over FlashRT `OraRtx`) | its episode state, how to bind the model to a session, the units of a turn, how to run a unit for several sessions | deadlines, protocols |
 | `StageScheduler` (mechanism) | turns, units, the order of a session's turns, binding, cancellation, measured unit durations, expected arrivals, how a shared unit runs | models, kernels, protocols, which turn should run |
 | `DeadlinePolicy` (policy) | classes, deadlines, when idle work may start, when turns share a unit | models, kernels, protocols, how units run |
 | `robot_clock` | the timing of a chunk-playing robot | models, the scheduler |
-| backend (`examples/ora_robot/fleet.py`) | the serving protocol; which requests have deadlines; speculation | kernels |
+| `Fleet`, `Lease`, `ChunkClock` (`flashrt_nexus/fleet.py`) | which robot holds which session, its clock, which requests have deadlines | models, protocols |
+| backend (`examples/ora_robot/fleet.py`) | the serving protocol; speculation | kernels |
 
 ## Scheduler
 
@@ -64,8 +67,9 @@ turn's session (`SessionPort.activate`, once per switch). `DeadlinePolicy` order
   otherwise meet.
 - **Shared units.** `Unit(kind, share=name)`: the turns the policy picks together at a shared unit run it through
   `shared[name](sessions)`; each is resumed with its result. The policy groups the turns that wait at the same shared
-  unit, and lets a turn wait for another action turn that is one unit short of it when that does not make it late and
-  either the other would be late otherwise or three or more sessions are active.
+  unit, as many as their deadlines allow, and lets a turn wait for another action turn that is one unit short of it
+  when that does not make it late and the other would be late otherwise, or the turns take less time in total that
+  way (by the measured unit times), or three or more sessions are active.
 - **Session order** (scheduler). Turns of a session run in submission order; the first one takes the most urgent
   class of those behind it (a request that arrives behind its own speculative turn does not wait for idle time).
 - **Cancellation** (scheduler). `cancel(turn)` raises `Cancelled` into the generator, bound to its session, before
