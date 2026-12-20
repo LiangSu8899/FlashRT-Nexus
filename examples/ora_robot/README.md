@@ -15,8 +15,10 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
   byte for byte.
 - `session.py`: `OraFlashRtBackend`, the episode backend the official server drives. One episode is one resident
   model sequence. Every turn runs on one worker thread that owns the model and its graphs.
-- `fleet.py`: `OraFleetBackend`, the same for several robots at once (`--robots N`): a model session per robot and
-  the stage scheduler of `flashrt_nexus`.
+- `fleet.py`: `OraFleetBackend`, the same for several robots at once (`--robots N`): the official protocol over
+  `flashrt_nexus.fleet` (a lease and a clock per robot, the stage scheduler).
+- `provider.py`: `OraProvider`, the model side of that (`docs/fleet_serving.md`): OraRtx's stages and sessions and a
+  request as a turn of those stages, with no protocol in it.
 - `robots.py`: virtual robots on a chunk-playing robot's clock, with recorded observation streams or drawn frames
   (a load generator for any Ora streaming server).
 
