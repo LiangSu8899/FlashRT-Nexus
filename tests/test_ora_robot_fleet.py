@@ -528,5 +528,34 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         await self.b.open_session(SimpleNamespace(prompt="t", seed=1))
 
 
+class ProgramByCard(unittest.TestCase):
+    """provider.ora_model: the FlashRT program follows the card's architecture exactly (the hybrid libraries are
+    built for sm_120a and sm_80, not for their neighbours)."""
+
+    def model(self, cap):
+        spec = importlib.util.spec_from_file_location("provider_by_card", ROOT / "examples" / "ora_robot" / "provider.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        torch = types.ModuleType("torch")
+        torch.cuda = SimpleNamespace(get_device_capability=lambda device=None: cap)
+        sm120 = types.ModuleType("flash_rt.models.ora.program_rtx")
+        sm120.OraRtx = lambda *a, **k: "OraRtx"
+        sm80 = types.ModuleType("flash_rt.models.ora.pipeline_rtx_sm80")
+        sm80.OraRtxSm80 = lambda *a, **k: "OraRtxSm80"
+        mods = {"torch": torch, "flash_rt": Mock(), "flash_rt.models": Mock(), "flash_rt.models.ora": Mock(),
+                sm120.__name__: sm120, sm80.__name__: sm80}
+        with patch.dict(sys.modules, mods):
+            return mod.ora_model("policy", "drafter")
+
+    def test_sm120_and_sm80_get_their_program(self):
+        self.assertEqual(self.model((12, 0)), "OraRtx")
+        self.assertEqual(self.model((8, 0)), "OraRtxSm80")
+
+    def test_other_architectures_are_refused(self):
+        for cap in ((12, 1), (10, 0), (9, 0), (8, 6), (8, 9), (7, 5)):
+            with self.assertRaisesRegex(RuntimeError, f"no FlashRT Ora program for SM {cap[0]}.{cap[1]}"):
+                self.model(cap)
+
+
 if __name__ == "__main__":
     unittest.main()
