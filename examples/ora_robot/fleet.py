@@ -157,9 +157,10 @@ class OraFleetSession:
             self.beat = None
             if self.spec_turn is not None:
                 self.b.sched.cancel(self.spec_turn)
-            # after the session's queued turns: the slot is free only once nothing of this episode runs
-            await asyncio.get_running_loop().run_in_executor(None, self.b.sched.call, self.slot, lambda: None)
-            self.b.release(self)
+            try:    # after the session's queued turns: the slot is free only once nothing of this episode runs
+                await asyncio.get_running_loop().run_in_executor(None, self.b.sched.call, self.slot, lambda: None)
+            finally:
+                self.b.release(self)
 
     # ------------------------------------------------------------------------------------------ worker thread
     def _reset(self):
@@ -194,13 +195,21 @@ class OraFleetSession:
         return float(t), (max(used[1] - 1, 0) if triggered else min(used[1] + 1, horizon - 1))
 
     def _tail(self):
-        """After a shared action turn: this session's tail rows and adaptive sampling state (idle work)."""
-        self.m.act_finish()
+        """After a shared action turn: this session's tail rows and adaptive sampling state (idle work). The action
+        went out before it; if it fails, the turn is left half written and nothing runs on this episode until it
+        is reset."""
+        try:
+            self.m.act_finish()
+        except BaseException as e:
+            self.failed = e
+            _LOG.warning("Ora action turn could not be finished, the episode needs a reset", exc_info=True)
+            raise
         return None
         yield  # pragma: no cover
 
     def _rollback(self, cap):
-        """Back to the turn boundary. If that fails nothing runs on this episode until it is reset."""
+        """Back to the turn boundary. If that fails nothing runs on this episode until it is reset (as after a
+        failed _tail: `failed` is what every later turn raises)."""
         try:
             self.m.restore(cap)
         except BaseException as e:
@@ -405,7 +414,11 @@ class OraFleetBackend:
             raise RuntimeError(f"all {self.robots} sessions are in use")
         s = OraFleetSession(self, context, self.free.pop())
         self.live.append(s)
-        await s.reset()
+        try:
+            await s.reset()
+        except BaseException:      # failed or cancelled: the slot goes back once the worker is done with it
+            await asyncio.shield(s.close())
+            raise
         return s
 
     def release(self, session: OraFleetSession):

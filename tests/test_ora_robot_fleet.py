@@ -85,6 +85,7 @@ class FakeModel:
                                  tok=SimpleNamespace(decode=lambda ids, skip_special_tokens: "x" * len(ids)))
         self.t_base, self.turn_rows, self.gate = 0.05, 1, None
         self.fail_act = self.fail_restore = self.hook = None
+        self.fail_tail = self.fail_reset = self.reset_gate = None      # fail_tail: the session name whose tail fails
 
     def new_session(self, seed=None):
         return Slot(observed=0, acted=0, rounds=0, name=None, rng=seed)
@@ -93,6 +94,10 @@ class FakeModel:
         self.active = s
 
     def reset_session(self, seed=None):
+        if self.reset_gate is not None:
+            self.reset_gate.wait(5)
+        if self.fail_reset is not None:
+            raise self.fail_reset
         self.active.update(observed=0, acted=0, rounds=0, rng=seed)
 
     opening = property(lambda self: self.active["observed"] == 0)
@@ -150,6 +155,8 @@ class FakeModel:
         return out
 
     def act_finish(self):
+        if self.fail_tail == self.active["name"]:
+            raise RuntimeError("failed tail")
         self.active["tail"] = True
         self.log.append((self.active["name"], "tail"))
 
@@ -184,13 +191,13 @@ P = 1 / 6
 
 
 class FleetTest(unittest.IsolatedAsyncioTestCase):
-    async def start(self, route, robots=2, **kw):
+    async def start(self, route, robots=2, names=None, **kw):
         self.m = FakeModel(route)
         kw.setdefault("phase_hold_ms", 0)
         self.b = fleet.OraFleetBackend(self.m, robots=robots, log_text=False, **kw)
         self.addCleanup(self.b.sched.stop)
         out = []
-        for name in "ab"[:robots]:
+        for name in (names if names is not None else "ab"[:robots]):
             s = await self.b.open_session(SimpleNamespace(prompt="task", seed=1))
             s.slot["name"] = name
             out.append(s)
@@ -424,6 +431,74 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.b.beats(a)), 1)
         await self.infer(b, obs(2))                         # b stops to reason: the next chunk sets its phase anew
         self.assertEqual(self.b.beats(a), [])
+
+    async def shared_turn(self, a, b):
+        """Both robots' action turns in one batch (as test_action_turns_waiting_together_share_one_batch)."""
+        await self.infer(a, obs(1))
+        await self.infer(b, obs(2))
+        self.b.sched.expect("third", self.b.sched.clock() + 60)
+        self.m.gate = threading.Event()
+        ta = asyncio.create_task(self.infer(a, obs(3)))
+        await asyncio.sleep(0.02)
+        tb = asyncio.create_task(self.infer(b, obs(4)))
+        await asyncio.sleep(0.02)
+        self.m.gate.set()
+        out = await asyncio.gather(ta, tb)
+        self.m.gate = None
+        return out
+
+    async def test_failed_tail_blocks_the_episode_until_reset(self):
+        a, b = await self.start(lambda s: "action", speculate=False)
+        self.m.fail_tail = "a"
+        with self.assertLogs(fleet.__name__, level="WARNING"):
+            ea, eb = await self.shared_turn(a, b)             # the actions went out; a's tail rows fail afterwards
+            await self.idle()
+        self.assertEqual((ea[1].kw["timing"]["shared"], eb[1].kw["timing"]["shared"]), (2.0, 2.0))
+        self.assertIsNotNone(a.failed)
+        self.assertIsNone(b.failed)
+        self.m.fail_tail = None
+        n = len(self.m.log)
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "failed tail"):
+                await self.infer(a, obs(5))
+        self.assertEqual(len(self.m.log), n)                # nothing ran on the half-written turn
+        e = await self.infer(b, obs(6))                     # the other robot is served as before
+        self.assertEqual(e[1].kw["actions"], ["b"])
+        await a.reset()
+        e = await self.infer(a, obs(7))
+        self.assertEqual(e[1].kw["actions"], ["a"])
+
+    async def test_failed_open_returns_the_slot(self):
+        (a,) = await self.start(lambda s: "action", robots=2, speculate=False, names="a")
+        self.m.fail_reset = RuntimeError("failed reset")
+        with self.assertRaisesRegex(RuntimeError, "failed reset"):
+            await self.b.open_session(SimpleNamespace(prompt="t", seed=1))
+        self.assertEqual((len(self.b.free), self.b.live), (1, [a]))
+        self.m.fail_reset = None
+        c = await self.b.open_session(SimpleNamespace(prompt="t", seed=1))      # the slot is there again
+        c.slot["name"] = "c"
+        e = await self.infer(c, obs(1))
+        self.assertEqual(e[1].kw["actions"], ["c"])
+        self.assertEqual((len(self.b.free), len(self.b.live)), (0, 2))
+
+    async def test_cancelled_open_returns_the_slot_after_the_worker_is_done_with_it(self):
+        (a,) = await self.start(lambda s: "action", robots=2, speculate=False, names="a")
+        self.m.reset_gate = threading.Event()               # the new session's reset blocks on the worker
+        task = asyncio.create_task(self.b.open_session(SimpleNamespace(prompt="t", seed=1)))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.b.free), 0)               # still with the worker: not handed out again
+        self.m.reset_gate.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        for _ in range(200):
+            if len(self.b.free) == 1:
+                break
+            await asyncio.sleep(0.005)
+        self.assertEqual((len(self.b.free), self.b.live), (1, [a]))
+        self.m.reset_gate = None
+        await self.b.open_session(SimpleNamespace(prompt="t", seed=1))
 
     async def test_close_frees_the_session(self):
         (a,) = await self.start(lambda s: "action", robots=1, speculate=False)
