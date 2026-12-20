@@ -112,8 +112,10 @@ A request is a turn of units `observe`, then `act` (shared) or reasoning rounds.
 sends the same frame again: that turn is computed ahead as an `IDLE` turn under a capsule and cancelled (state and
 random stream restored) if another frame arrives. After a shared action turn each robot's tail rows run as an `IDLE`
 turn of its own session. Every episode has its own random stream, seeded from the client's episode seed. A
-speculative turn that fails is rolled back; if the rollback itself fails, that episode refuses requests until it is
-reset, and the other robots are served as before.
+speculative turn that fails is rolled back. If the rollback itself fails, or the tail rows after a shared action
+turn fail, the episode state is unknown: that episode refuses requests until it is reset, and the other robots are
+served as before. A session whose opening reset fails or is cancelled gives its slot back once the worker is done
+with it.
 
 ## Measurements
 
