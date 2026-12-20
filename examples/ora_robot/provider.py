@@ -17,22 +17,18 @@ import numpy as np
 
 from flashrt_nexus.stage_scheduler import IDLE, TEXT
 
+if __package__:
+    from .targets import program_class
+else:   # run as a file
+    from targets import program_class
+
 
 def ora_model(policy, drafter=None, camera_shapes=((450, 600),) * 3, device="cuda", **kw):
-    """FlashRT's Ora program for the card: `OraRtx` on SM 12.0 (RTX 50, RTX PRO Blackwell), `OraRtxSm90` on SM 9.0
-    (H100 / H200), `OraRtxSm80` on SM 8.0 (A100 / A800). The provider below only uses what they share (the program is
-    one, the hardware parts differ)."""
+    """FlashRT's Ora program for the card (targets.py): `OraRtx` on SM 12.0 (RTX 50, RTX PRO Blackwell), `OraRtxSm90`
+    on SM 9.0 (H100 / H200), `OraRtxSm80` on SM 8.0 (A100 / A800). The provider below only uses what they share (the
+    program is one, the hardware parts differ)."""
     import torch
-    cap = tuple(torch.cuda.get_device_capability(device))
-    if cap == (8, 0):
-        from flash_rt.models.ora.pipeline_rtx_sm80 import OraRtxSm80 as Program
-    elif cap == (9, 0):
-        from flash_rt.models.ora.pipeline_rtx_sm90 import OraRtxSm90 as Program
-    elif cap == (12, 0):          # the hybrid library is built for sm_120a
-        from flash_rt.models.ora.program_rtx import OraRtx as Program
-    else:
-        raise RuntimeError(
-            f"no FlashRT Ora program for SM {cap[0]}.{cap[1]} in this example (SM 12.0, SM 9.0, SM 8.0)")
+    Program = program_class(torch.cuda.get_device_capability(device))
     return Program(policy, drafter, camera_shapes=camera_shapes, device=device, **kw)
 
 

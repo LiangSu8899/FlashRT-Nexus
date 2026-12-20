@@ -19,6 +19,9 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
   `flashrt_nexus.fleet` (a lease and a clock per robot, the stage scheduler).
 - `provider.py`: `OraProvider`, the model side of that (`docs/fleet_serving.md`): OraRtx's stages and sessions and a
   request as a turn of those stages, with no protocol in it.
+- `targets.py`: the cards FlashRT serves Ora on, one row per GPU architecture: its program, its kernel library and
+  the checkpoint pairs measured on it. `provider.ora_model` loads the row's program; a launcher asks from the shell
+  (`python targets.py 9.0` prints `sm90 fp8 mixed`).
 - `robots.py`: virtual robots on a chunk-playing robot's clock, with recorded observation streams or drawn frames
   (a load generator for any Ora streaming server).
 - `fleet_run.py`: the same robots in process (no network, no official package): what one card carries and the stage
