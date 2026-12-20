@@ -221,6 +221,10 @@ class Fleet:
         """What a turn yields before `stage`: shared when the provider declared it so (and sharing is on)."""
         return Unit(stage, klass, stage if stage in self.shared else None)
 
+    def answered(self):
+        """For a turn: its request's answer just went out, the stage it is in goes on (StageScheduler.answered)."""
+        self.sched.answered()
+
     def take(self, clock: ChunkClock | None = None) -> Lease:
         """A free session for a new client (not blocking; `Lease.reset` starts its episode)."""
         if not self.free:
@@ -242,6 +246,16 @@ class Fleet:
     def on_worker(self, fn):
         """fn() on the worker thread (it owns the model), bound to a session; blocking."""
         return self.sched.call(self.free[0] if self.free else self.live[0].session, fn)
+
+    def state(self, id: str = "0"):
+        """What this worker reports for placement (flashrt_nexus/placement.py): the stages of a request, the stage
+        times the scheduler measured, the widths of shared stages and its clients' clocks."""
+        from flashrt_nexus.placement import Demand, WorkerState
+        d = self.provider.describe()
+        return WorkerState(id=id, request=tuple(d["request"]), est=dict(self.sched.est), shared=dict(self.shared),
+                           idle=tuple(d.get("idle", ())),
+                           clients=[Demand(l.clock.period, l.clock.budget) for l in self.live], free=len(self.free),
+                           measured=dict(self.sched.measured))
 
     def close(self):
         self.sched.stop()

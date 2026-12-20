@@ -206,6 +206,7 @@ class StageScheduler:
         self.clock = clock
         self.est = dict(estimates or {})          # unit kind -> seconds (moving estimate of measured durations);
         #                                           a shared unit `name` run for n sessions: f"{name}x{n}"
+        self.measured: dict = {}                  # unit kind -> times measured here (0: the estimate is a seed)
         self.request_kinds: tuple = ()            # the units of one action request (their sum = its service time)
         self.shared: dict = {}                    # name -> fn(sessions) -> one result per session
         self.join_from: dict = {}                 # name -> the unit kind right before that shared unit
@@ -326,8 +327,7 @@ class StageScheduler:
         t1 = self.clock()
         key = f"{name}x{len(turns)}"
         with self._cv:
-            old = self.est.get(key)
-            self.est[key] = (t1 - t0) if old is None else 0.8 * old + 0.2 * (t1 - t0)
+            self._measured(key, t1 - t0)
             self.stats["shared"] += 1
             self.stats["shared_turns"] += len(turns)
             self.stats["busy_s"] += t1 - t0
@@ -355,9 +355,24 @@ class StageScheduler:
             turn.started, turn.share = True, None
             self._step(turn, kind, t1, next)
 
+    def _measured(self, key: str, dt: float):
+        """A measured duration into the moving estimate (a fifth of the way per measurement, from the seeded value
+        when there is one), and counted: `measured[key]` says how much of an estimate is this worker's own."""
+        self.measured[key] = self.measured.get(key, 0) + 1
+        old = self.est.get(key)
+        self.est[key] = dt if old is None else 0.8 * old + 0.2 * dt
+
+    def answered(self):
+        """A turn calls this (on the worker, inside a stage) when its request's answer goes out although the stage
+        goes on: the stage's time up to here is kept as "<stage>:answer" -- what the client waits for."""
+        r = getattr(self, "_running", None)
+        if r is not None:
+            self._measured(r[0] + ":answer", self.clock() - r[1])
+
     def _step(self, turn: Turn, kind: str, t1: float, advance, cancelled: bool = False, timed: bool = True):
         """Advance the turn's generator once and book the result (timed: the step is the unit `kind` itself)."""
         nxt = None
+        self._running = (kind, t1) if timed else None
         try:
             if advance is not None:
                 nxt = advance(turn.gen)
@@ -370,13 +385,13 @@ class StageScheduler:
         except BaseException as e:   # the turn failed: its session's later turns still run (the owner decides)
             turn.error, turn.done = e, True
         t2 = self.clock()
+        self._running = None
         with self._cv:
             turn.last_run = t2
             if not cancelled:
                 turn.units.append((kind, t1, (t2 - t1) * 1e3))
                 if timed:                                             # (a shared unit is timed by its runner)
-                    old = self.est.get(kind)
-                    self.est[kind] = (t2 - t1) if old is None else 0.8 * old + 0.2 * (t2 - t1)
+                    self._measured(kind, t2 - t1)
                     self.stats["busy_s"] += t2 - t1
                 self.stats["units"] += 1
             if not turn.done and not isinstance(nxt, Unit):
