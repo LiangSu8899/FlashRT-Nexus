@@ -1,46 +1,54 @@
-"""Deadline scheduling of staged turns over sessions that share one model (reference implementation).
+"""Staged turns over sessions that share one model: the mechanism (`StageScheduler`) and a deadline policy for robots
+that play action chunks (`DeadlinePolicy`). Reference implementation.
 
 For workloads where several stateful sessions share one GPU and some requests have hard deadlines: robot policies
 served to several robots (flashrt_nexus/robot_clock.py, examples/ora_robot/fleet.py, docs/robot_fleet.md). A
 request-queue server sees requests; this scheduler sees units of model work, the deadlines they belong to and the
 requests that are about to arrive.
 
-Model. A *turn* is a generator bound to a session (any hashable object, told apart by identity). Each step of the
+Mechanism. A *turn* is a generator bound to a session (any hashable object, told apart by identity). Each step of the
 generator runs one *unit* of model work (an observation prefill, an action decode, one verify round of a text turn,
-...) and yields a `Unit` naming the next one; the scheduler decides, between units, which turn runs next and binds
-the model to that turn's session first (`SessionPort.activate`). One worker thread owns the model. The scheduler
-knows no model, kernel or protocol.
+...) and yields a `Unit` naming the next one. One worker thread owns the model; between units it asks the policy
+what runs next and binds the model to that turn's session first (`SessionPort.activate`). The scheduler keeps
+  * the order of a session's turns: submission order; the first one carries the most urgent class and deadline of
+    the turns queued behind it (a request that arrives behind its own speculative turn does not wait for idle time);
+  * a moving estimate of the duration of every unit kind, from the units it ran;
+  * the sessions' expected arrivals (`expect`: a session's next request, known from its period);
+  * shared units. A turn may yield `Unit(kind, share=name)`: its next unit can run for several sessions at once (a
+    decode step whose weight passes serve one row per session). Turns picked together run it through
+    `shared[name](sessions) -> results`; each turn is resumed with its result, unbound, and yields another unit for
+    work on its own session;
+  * cancellation: a cancelled turn gets `Cancelled` raised into it, bound to its session, before anything else runs.
+It knows no model, kernel, protocol or deadline rule.
 
-Classes.
+Policy. `pick(sched, heads, now)` returns a turn, a group of turns at one shared unit, or nothing and when to ask
+again. `DeadlinePolicy` orders by a turn's class:
   ACTION  the turn has a deadline (a robot will run out of actions): earliest deadline first.
   TEXT    someone waits but no chunk is due (a reasoning turn; the robot is already stopped): runs when no ACTION
           turn is ready, one unit at a time, so an arriving action waits for at most one unit. It does not starve
           under a stream of action turns: a TEXT turn that has not run for `text_slice` gets its next unit before
           them.
   IDLE    nobody waits yet (speculative work): runs when nothing else is ready.
-A TEXT or IDLE unit does not start if it would make an *expected* action request (`expect`: a session's next arrival,
-known from its period) miss a deadline it would otherwise meet (`fits`).
+A TEXT or IDLE unit does not start if it would make an *expected* action request miss a deadline it would otherwise
+meet (`fits`). Turns that wait at the same shared unit run it together. When the most urgent turn is at a shared unit
+and another action turn is one unit short of it (`join_from[name]`), the turn waits for the other to catch up and
+shares the unit if that does not make it late (or it is late anyway) and either the other would be late otherwise or
+the server is loaded (three or more sessions active): sharing then buys GPU time; with two robots the first one is
+simply answered first.
 
-Shared units. A turn may yield `Unit(kind, share=name)`: its next unit can run for several sessions at once (a
-decode step whose weight passes serve one row per session). Turns that wait at the same shared unit run it together
-(`shared[name](sessions) -> results`; each turn is resumed with its result, unbound: it yields another unit for work
-on its own session). When the most urgent turn is at a shared unit and another action turn is one unit short of it
-(`join_from[name]`), the turn waits for the other to catch up and shares the unit if that does not make it late (or
-it is late anyway) and either the other would be late otherwise or the server is loaded (three or more sessions
-active): sharing then buys GPU time; with two robots the first one is simply answered first.
-
-Turns of one session run in submission order; the first one runs with the most urgent class and deadline of the turns
-queued behind it (a request that arrives behind its own speculative turn does not wait for idle time).
+Another workload replaces the policy and nothing else (rollouts in lock step have no deadlines: their policy runs a
+shared unit when every session waits at it; tests/test_stage_scheduler.py has one).
 """
 from __future__ import annotations
 
+import collections
 import itertools
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Generator, Protocol
 
-ACTION, TEXT, IDLE = 0, 1, 2
+ACTION, TEXT, IDLE = 0, 1, 2          # a turn's class: smaller is more urgent
 
 
 class SessionPort(Protocol):
@@ -87,21 +95,100 @@ class Turn:
         self.klass, self.deadline = klass, deadline
 
 
-class StageScheduler:
-    def __init__(self, port: SessionPort, budget_ms: float = 340 / 3, estimates: dict | None = None,
-                 clock: Callable[[], float] = time.perf_counter, margin_ms: float = 4.0, grace_ms: float = 30.0,
-                 text_slice_ms: float = 50.0):
-        self.port = port
-        self.budget = budget_ms / 1e3
-        self.margin = margin_ms / 1e3
-        self.grace = grace_ms / 1e3
+class Policy(Protocol):
+    """What runs next. Called between units, on the worker, under the scheduler's lock."""
+
+    def pick(self, sched: "StageScheduler", heads: list, now: float) -> tuple:
+        """heads: (turn, class, deadline) of every session's first turn (`StageScheduler.heads`).
+        Returns (item, wake): item is one of those turns (its next unit runs alone, bound to its session), a tuple
+        of them that wait at the same shared unit (they run it together), or None; wake: when to ask again if
+        nothing else changes (None: only when something changes)."""
+        ...
+
+
+class DeadlinePolicy:
+    """Robots that play action chunks: deadlines first, waiting turns without starvation, idle work last and never
+    in the way of a request that is about to arrive (the module docstring)."""
+
+    def __init__(self, budget_ms: float = 340 / 3, margin_ms: float = 4.0, grace_ms: float = 30.0,
+                 text_slice_ms: float = 50.0, loaded: int = 3):
+        """budget_ms: an expected action request is due this long after it arrives. margin_ms: slack kept before a
+        deadline. grace_ms: how long an expected request that did not come still counts. text_slice_ms: the longest a
+        TEXT turn waits behind action turns. loaded: from this many active sessions on, action turns share a unit
+        whenever that is safe."""
+        self.budget, self.margin, self.grace = budget_ms / 1e3, margin_ms / 1e3, grace_ms / 1e3
         self.text_slice = text_slice_ms / 1e3
+        self.loaded = loaded
+
+    def fits(self, sched: "StageScheduler", length: float, now: float, exclude=None) -> bool:
+        """May a unit of `length` start now? Not if an expected action request that would meet its deadline without
+        the unit misses it with the unit (the expected requests are served in arrival order, one after another).
+        exclude: a session whose own expected request does not count (the unit is that request's work)."""
+        t0, t1, s = now, now + length, sched.service()
+        for at in sorted(sched.expected(exclude)):
+            if at < now - self.grace:
+                continue                       # it did not come: the robot stopped or the prediction was wrong
+            a = max(at, now)                   # overdue: any moment now
+            t0, t1 = max(t0, a) + s, max(t1, a) + s
+            due = a + self.budget - self.margin
+            if t0 <= due < t1:
+                return False
+        return True
+
+    def pick(self, sched: "StageScheduler", heads: list, now: float) -> tuple:
+        act = [(dl, t.seq, t) for t, k, dl in heads if k == ACTION]
+        if act:
+            dl, _, t = min(act, key=lambda x: x[:2])
+            txt = [(max(h.last_run, h.arrival), h.seq, h) for h, k, _ in heads if k == TEXT]
+            if txt and min(txt, key=lambda x: x[:2])[0] + self.text_slice <= now:   # a waiting turn's slice is due
+                return self._group(sched, min(txt, key=lambda x: x[:2])[2], None, heads, now), None
+            return self._group(sched, t, dl, heads, now), None
+        for klass in (TEXT, IDLE):
+            c = [t for t, k, _ in heads if k == klass]
+            if c:
+                t = min(c, key=lambda t: (t.last_run, t.seq))      # least recently run
+                if self.fits(sched, sched.est.get(t.kind, 0.0), now, exclude=t.session):
+                    return self._group(sched, t, None, heads, now), None
+                sched.stats["deferred"] += 1
+                due = [a for a in sched.expected() if a >= now - self.grace]
+                return None, (min(due) + self.grace if due else None)
+        return None, None
+
+    def _group(self, sched: "StageScheduler", t: Turn, deadline, heads: list, now: float):
+        """t is the turn to run. At a shared unit: the group to run it with (a tuple), or the turn that should catch
+        up first, or t alone."""
+        if t.share is None or t.share not in sched.shared:
+            return t
+        ready = [h for h, _, _ in heads if h is not t and h.share == t.share]
+        if ready:
+            ready.sort(key=lambda h: (h.klass, h.deadline if h.deadline is not None else h.arrival, h.seq))
+            return (t, *ready[:sched.max_share - 1])
+        src = sched.join_from.get(t.share)
+        late = [(dl, h.seq, h) for h, k, dl in heads if h is not t and k == ACTION and h.kind == src]
+        if late:
+            dl_b, _, b = min(late, key=lambda x: x[:2])
+            e_k, e_j = sched.est.get(t.kind, 0.0), sched.est.get(b.kind, 0.0)
+            joined = now + e_j + sched.shared_est(t.share, 2)          # b catches up, then both together
+            safe = deadline is None or joined <= deadline - self.margin or now + e_k > deadline
+            b_late = now + e_k + e_j + e_k > dl_b - self.margin        # t first, then b's two units
+            if safe and (b_late or sched.active() >= self.loaded):
+                sched.stats["joins"] += 1
+                return b
+        return t
+
+
+class StageScheduler:
+    def __init__(self, port: SessionPort, policy: Policy | None = None, estimates: dict | None = None,
+                 clock: Callable[[], float] = time.perf_counter):
+        self.port = port
+        self.policy = policy if policy is not None else DeadlinePolicy()
         self.clock = clock
-        self.est = dict(estimates or {})          # unit kind -> seconds (moving estimate of measured durations)
+        self.est = dict(estimates or {})          # unit kind -> seconds (moving estimate of measured durations);
+        #                                           a shared unit `name` run for n sessions: f"{name}x{n}"
         self.request_kinds: tuple = ()            # the units of one action request (their sum = its service time)
         self.shared: dict = {}                    # name -> fn(sessions) -> one result per session
         self.join_from: dict = {}                 # name -> the unit kind right before that shared unit
-        self.max_share = 4
+        self.max_share = 4                        # the most sessions one shared unit takes
         self._queues: dict = {}                   # session -> its turns in submission order
         self._expect: dict = {}                   # session -> expected arrival of its next action request
         self._seq = itertools.count()
@@ -109,8 +196,8 @@ class StageScheduler:
         self._cv = threading.Condition()
         self._thread: threading.Thread | None = None
         self._stop = False
-        self.stats = dict(units=0, switches=0, deferred=0, busy_s=0.0, switch_s=0.0, shared=0, shared_turns=0,
-                          joins=0)
+        self.stats = collections.Counter()        # units, switches, shared, shared_turns, busy_s, switch_s (and the
+        #                                           policy's: deferred, joins)
 
     # ---------------------------------------------------------------------------------------------- submission
     def submit(self, session, gen: Generator, kind: str, klass: int = ACTION, deadline: float | None = None,
@@ -140,11 +227,6 @@ class StageScheduler:
                 self._expect[session] = at
             self._cv.notify_all()
 
-    def expected(self, exclude=None) -> list:
-        """The other sessions' expected arrivals (absolute times)."""
-        with self._cv:
-            return [at for s, at in self._expect.items() if s is not exclude]
-
     def finished(self, turn: Turn) -> bool:
         """The turn's last unit has run (its result is set)."""
         with self._cv:
@@ -157,27 +239,8 @@ class StageScheduler:
             if not self._queues.get(session):
                 self._queues.pop(session, None)
 
-    # ---------------------------------------------------------------------------------------------- policy
-    def service(self) -> float:
-        """Estimated model time of one action request."""
-        return sum(self.est.get(k, 0.0) for k in self.request_kinds)
-
-    def fits(self, length: float, now: float, exclude=None) -> bool:
-        """May a unit of `length` start now? Not if an expected action request that would meet its deadline without
-        the unit misses it with the unit (the expected requests are served in arrival order, one after another).
-        exclude: a session whose own expected request does not count (the unit is that request's work)."""
-        t0, t1, s = now, now + length, self.service()
-        for at in sorted(a for k, a in self._expect.items() if k is not exclude):
-            if at < now - self.grace:
-                continue                       # it did not come: the robot stopped or the prediction was wrong
-            a = max(at, now)                   # overdue: any moment now
-            t0, t1 = max(t0, a) + s, max(t1, a) + s
-            due = a + self.budget - self.margin
-            if t0 <= due < t1:
-                return False
-        return True
-
-    def _heads(self) -> list:
+    # ---------------------------------------------------------------------------------------------- what a policy reads
+    def heads(self) -> list:
         """(turn, class, deadline) of every session's first turn. Turns of a session run in order, so the first one
         takes the most urgent class and the earliest deadline of the turns queued behind it."""
         out = []
@@ -188,56 +251,31 @@ class StageScheduler:
                 out.append((q[0], klass, min(dl) if dl else None))
         return out
 
-    def _pick(self, now: float):
-        """(turn, None) to run, or (None, wake-up time or None) when nothing may run now."""
-        heads = self._heads()
-        gone = [t for t, _, _ in heads if t.cancelled]
-        if gone:
-            return gone[0], None               # let it undo its work first: its session's next turn waits for it
-        act = [(dl, t.seq, t) for t, k, dl in heads if k == ACTION]
-        if act:
-            dl, _, t = min(act, key=lambda x: x[:2])
-            txt = [(max(h.last_run, h.arrival), h.seq, h) for h, k, _ in heads if k == TEXT]
-            if txt and min(txt, key=lambda x: x[:2])[0] + self.text_slice <= now:   # a waiting turn's slice is due
-                return self._share(min(txt, key=lambda x: x[:2])[2], None, heads, now), None
-            return self._share(t, dl, heads, now), None
-        for klass in (TEXT, IDLE):
-            c = [t for t, k, _ in heads if k == klass]
-            if c:
-                t = min(c, key=lambda t: (t.last_run, t.seq))      # least recently run
-                if self.fits(self.est.get(t.kind, 0.0), now, exclude=t.session):
-                    return self._share(t, None, heads, now), None
-                self.stats["deferred"] += 1
-                due = [a for a in self._expect.values() if a >= now - self.grace]
-                return None, (min(due) + self.grace if due else None)
-        return None, None
+    def expected(self, exclude=None) -> list:
+        """The sessions' expected arrivals (absolute times), without `exclude`'s."""
+        with self._cv:
+            return [at for s, at in self._expect.items() if s is not exclude]
+
+    def active(self) -> int:
+        """Sessions that have a turn queued or a request expected."""
+        with self._cv:
+            return len({s for s, q in self._queues.items() if q} | set(self._expect))
+
+    def service(self) -> float:
+        """Estimated model time of one action request."""
+        return sum(self.est.get(k, 0.0) for k in self.request_kinds)
 
     def shared_est(self, name: str, n: int) -> float:
-        """Estimated duration of the shared unit `name` for n sessions."""
-        return self.est.get(f"{name}x{n}", self.est.get(name, 0.0) * (1 + 0.13 * (n - 1)))
+        """Estimated duration of the shared unit `name` for n sessions (until one has run: that of one session)."""
+        return self.est.get(f"{name}x{n}", self.est.get(name, 0.0))
 
-    def _share(self, t: Turn, deadline, heads, now: float):
-        """t is the turn to run. At a shared unit: the group to run it with (a tuple), or the turn that should catch
-        up first, or t alone."""
-        if t.share is None or t.share not in self.shared:
-            return t
-        ready = [h for h, _, _ in heads if h is not t and h.share == t.share and not h.cancelled]
-        if ready:
-            ready.sort(key=lambda h: (h.klass, h.deadline if h.deadline is not None else h.arrival, h.seq))
-            return (t, *ready[:self.max_share - 1])
-        src = self.join_from.get(t.share)
-        late = [(dl, h.seq, h) for h, k, dl in heads if h is not t and k == ACTION and h.kind == src]
-        if late:
-            dl_b, _, b = min(late, key=lambda x: x[:2])
-            e_k, e_j, e_2 = self.est.get(t.kind, 0.0), self.est.get(b.kind, 0.0), self.shared_est(t.share, 2)
-            joined = now + e_j + e_2                           # b catches up, then both together
-            safe = deadline is None or joined <= deadline - self.margin or now + e_k > deadline
-            b_late = now + e_k + e_j + e_k > dl_b - self.margin        # t first, then b's two units
-            active = len({s for s, q in self._queues.items() if q} | set(self._expect))
-            if safe and (b_late or active >= 3):
-                self.stats["joins"] += 1
-                return b
-        return t
+    def _pick(self, now: float):
+        """(turn or group, None) to run, or (None, wake-up time or None) when nothing may run now."""
+        heads = self.heads()
+        for t, _, _ in heads:
+            if t.cancelled:
+                return t, None                 # it undoes its work first: its session's next turn waits for it
+        return self.policy.pick(self, heads, now)
 
     # ---------------------------------------------------------------------------------------------- execution
     def run_next(self) -> bool:

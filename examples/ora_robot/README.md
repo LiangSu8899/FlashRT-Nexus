@@ -17,8 +17,8 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
   model sequence. Every turn runs on one worker thread that owns the model and its graphs.
 - `fleet.py`: `OraFleetBackend`, the same for several robots at once (`--robots N`): a model session per robot and
   the stage scheduler of `flashrt_nexus`.
-- `robots.py`: virtual robots that replay observation streams on a chunk-playing robot's clock (a load generator
-  for any Ora streaming server).
+- `robots.py`: virtual robots on a chunk-playing robot's clock, with recorded observation streams or drawn frames
+  (a load generator for any Ora streaming server).
 
 ## What the session adds to the model
 
@@ -77,8 +77,9 @@ action request latency and chunks the station counts late per episode (of 119):
 | 3 | 87 ms, 12 late | 245 ms, 119 late | 273 ms, 118 late |
 
 The official session-isolation test passes (every robot's transcript is identical alone and concurrent). Design,
-options, measurements and limits: [`docs/robot_fleet.md`](../../docs/robot_fleet.md). `robots.py` replays observation
-streams on the robots' clock against any Ora streaming server.
+options, measurements and limits: [`docs/robot_fleet.md`](../../docs/robot_fleet.md). `robots.py` runs virtual
+robots on that clock against any Ora streaming server (`--clients 3`, drawn frames unless `--obs` gives recorded
+streams).
 
 ## Results
 

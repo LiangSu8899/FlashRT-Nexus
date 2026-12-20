@@ -80,6 +80,7 @@ class FakeModel:
         self.L = SimpleNamespace(is_action=lambda r: r == "action", done="done", horizon=5,
                                  tok=SimpleNamespace(decode=lambda ids, skip_special_tokens: "x" * len(ids)))
         self.t_base, self.turn_rows, self.gate = 0.05, 1, None
+        self.fail_act = self.fail_restore = None
 
     def new_session(self, seed=None):
         return Slot(observed=0, acted=0, rounds=0, name=None, rng=seed)
@@ -103,6 +104,8 @@ class FakeModel:
         return dict(self.active)
 
     def restore(self, cap):
+        if self.fail_restore is not None:
+            raise self.fail_restore
         name = self.active["name"]
         self.active.clear()
         self.active.update(cap, name=name)
@@ -118,6 +121,8 @@ class FakeModel:
         return self.route(s)
 
     def act(self, timing):
+        if self.fail_act is not None:
+            raise self.fail_act
         s = self.active
         timing.update(action_ms=0, fsq_ms=0)
         s["acted"] += 1
@@ -164,7 +169,8 @@ class FakeModel:
 class FleetTest(unittest.IsolatedAsyncioTestCase):
     async def start(self, route, robots=2, **kw):
         self.m = FakeModel(route)
-        self.b = fleet.OraFleetBackend(self.m, robots=robots, phase_hold_ms=0, log_text=False, **kw)
+        kw.setdefault("phase_hold_ms", 0)
+        self.b = fleet.OraFleetBackend(self.m, robots=robots, log_text=False, **kw)
         self.addCleanup(self.b.sched.stop)
         out = []
         for name in "ab"[:robots]:
@@ -208,6 +214,50 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(e[1].kw["timing"]["speculative"], 1.0)
         self.assertEqual(len(self.m.log), n)                # nothing ran for the request
         self.assertEqual(a.stats["spec_hits"], 1)
+
+    async def test_speculative_turn_reports_its_own_sessions_state(self):
+        a, b = await self.start(lambda s: "text" if (s["name"], s["observed"]) == ("a", 1) else "action")
+        await self.infer(a, obs(1))
+        await self.idle()                                   # a: reasoning turn, then the predicted turn (2 observes)
+        for v in (2, 3, 4):
+            await self.infer(b, obs(v))                     # the model is bound to b now
+        e = await self.infer(a, obs(1))
+        self.assertEqual(e[1].kw["timing"]["speculative"], 1.0)
+        self.assertEqual(e[2].kw["fields"]["server.resident_tokens"], 2)
+
+    async def test_failed_prediction_rolls_back_before_the_retry(self):
+        (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1)
+        self.m.fail_act = RuntimeError("failed action")
+        with self.assertLogs(fleet.__name__, level="WARNING"):
+            await self.infer(a, obs(1))
+            await self.idle()
+        self.assertEqual(self.m.log[-1], ("a", "restore"))
+        self.assertIsNone(a.spec)
+        self.assertEqual((a.slot["observed"], a.slot["acted"]), (1, 0))
+        self.m.fail_act = None
+        e = await self.infer(a, obs(1))
+        self.assertEqual(e[1].kw["actions"], ["a"])
+        self.assertNotIn("speculative", e[1].kw["timing"])
+
+    async def test_failed_restore_blocks_the_episode_until_reset(self):
+        a, b = await self.start(lambda s: "text" if (s["name"], s["observed"]) == ("a", 1) else "action")
+        self.m.fail_act = RuntimeError("failed action")
+        self.m.fail_restore = RuntimeError("failed restore")
+        with self.assertLogs(fleet.__name__, level="WARNING"):
+            await self.infer(a, obs(1))
+            await self.idle()
+        self.m.fail_act = None
+        n = len(self.m.log)
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, "failed restore"):
+                await self.infer(a, obs(1))
+        self.assertEqual(len(self.m.log), n)                # nothing ran on the unknown state
+        e = await self.infer(b, obs(2))                     # the other robot is served as before
+        self.assertEqual(e[1].kw["actions"], ["b"])
+        self.m.fail_restore = None
+        await a.reset()
+        e = await self.infer(a, obs(1))                     # a new episode
+        self.assertEqual(e[0].route, Route.TEXT)
 
     async def test_another_frame_restores_the_capsule_and_recomputes(self):
         (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1)
@@ -298,6 +348,33 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.kinds(ea), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
         await self.infer(a, obs(5))                         # the tail ran before the session's next turn
         self.assertTrue(a.slot["tail"])
+
+    async def test_phase_is_placed_against_a_robot_whose_request_is_being_served(self):
+        a, b = await self.start(lambda s: "action", speculate=False, phase_hold_ms=60)
+        await self.infer(b, obs(1))                         # b plays chunks: its requests come one period apart
+        self.m.gate = threading.Event()
+        tb = asyncio.create_task(self.infer(b, obs(2)))     # b's request is being served (blocked in observe())
+        await asyncio.sleep(0.02)
+        self.assertEqual(self.b.sched.expected(a.slot), [])            # no longer "expected" ...
+        self.assertEqual(self.b.beats(a), [b.beat])                    # ... but its grid is known
+        self.m.gate.set()
+        await tb
+        self.m.gate = None
+        seen = []
+        with patch.object(fleet, "place_phase", lambda now, others, *rest: seen.append(list(others)) or 0.0):
+            await self.infer(a, obs(3))                     # a's first chunk has no deadline: its phase is chosen
+        self.assertEqual(seen, [[b.beat]])
+        self.assertIsNotNone(a.beat)
+        await b.close()
+        self.assertEqual(self.b.beats(a), [])
+
+    async def test_reasoning_robot_has_no_phase(self):
+        a, b = await self.start(lambda s: "text" if (s["name"], s["observed"]) == ("b", 2) else "action",
+                                speculate=False)
+        await self.infer(b, obs(1))
+        self.assertEqual(len(self.b.beats(a)), 1)
+        await self.infer(b, obs(2))                         # b stops to reason: the next chunk sets its phase anew
+        self.assertEqual(self.b.beats(a), [])
 
     async def test_close_frees_the_session(self):
         (a,) = await self.start(lambda s: "action", robots=1, speculate=False)

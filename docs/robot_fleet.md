@@ -1,8 +1,8 @@
 # Robot fleets (stage scheduler)
 
 Several robots served by one policy on one GPU. Reference implementation: `flashrt_nexus/stage_scheduler.py`
-(model-agnostic), `flashrt_nexus/robot_clock.py`; example backend for Ora behind the official streaming server:
-`examples/ora_robot/fleet.py`.
+(model-agnostic: the scheduling mechanism and a deadline policy), `flashrt_nexus/robot_clock.py`; example backend
+for Ora behind the official streaming server: `examples/ora_robot/fleet.py`.
 
 ## The workload
 
@@ -29,7 +29,8 @@ A robot that plays action chunks is not a request queue.
 | Layer | Knows | Does not know |
 |---|---|---|
 | model frontend (`SessionPort`: FlashRT `OraRtx` sessions) | its episode state, how to bind the model to a session, the units of a turn, how to run a unit for several sessions | deadlines, protocols |
-| `StageScheduler` | turns, units, classes, deadlines, expected arrivals, shared units | models, kernels, protocols, robots |
+| `StageScheduler` (mechanism) | turns, units, the order of a session's turns, binding, cancellation, measured unit durations, expected arrivals, how a shared unit runs | models, kernels, protocols, which turn should run |
+| `DeadlinePolicy` (policy) | classes, deadlines, when idle work may start, when turns share a unit | models, kernels, protocols, how units run |
 | `robot_clock` | the timing of a chunk-playing robot | models, the scheduler |
 | backend (`examples/ora_robot/fleet.py`) | the serving protocol; which requests have deadlines; speculation | kernels |
 
@@ -47,8 +48,8 @@ def turn():
     ...
 ```
 
-One worker thread owns the model. Between units it picks the next turn and binds the model to that turn's session
-(`SessionPort.activate`, once per switch).
+One worker thread owns the model. Between units it asks the policy what runs next and binds the model to that
+turn's session (`SessionPort.activate`, once per switch). `DeadlinePolicy` orders turns by class:
 
 | Class | Meaning | Order |
 |---|---|---|
@@ -57,25 +58,31 @@ One worker thread owns the model. Between units it picks the next turn and binds
 | `IDLE` | nobody waits yet (speculation, tail work) | last |
 
 - **Expected arrivals.** `expect(session, time)` tells the scheduler when a session's next deadline request will
-  arrive. A `TEXT` or `IDLE` unit does not start when it would make such a request miss a deadline it would
+  arrive. The policy does not start a `TEXT` or `IDLE` unit that would make such a request miss a deadline it would
   otherwise meet.
-- **Session order.** Turns of a session run in submission order; the first one takes the most urgent class of those
-  behind it (a request that arrives behind its own speculative turn does not wait for idle time).
-- **Shared units.** `Unit(kind, share=name)`: turns that wait at the same shared unit run it together through
-  `shared[name](sessions)`; each is resumed with its result. A turn at a shared unit waits for another action turn
-  that is one unit short of it when that does not make it late and either the other would be late otherwise or three
-  or more sessions are active.
-- **Cancellation.** `cancel(turn)` raises `Cancelled` into the generator, bound to its session, before its next unit.
+- **Shared units.** `Unit(kind, share=name)`: the turns the policy picks together at a shared unit run it through
+  `shared[name](sessions)`; each is resumed with its result. The policy groups the turns that wait at the same shared
+  unit, and lets a turn wait for another action turn that is one unit short of it when that does not make it late and
+  either the other would be late otherwise or three or more sessions are active.
+- **Session order** (scheduler). Turns of a session run in submission order; the first one takes the most urgent
+  class of those behind it (a request that arrives behind its own speculative turn does not wait for idle time).
+- **Cancellation** (scheduler). `cancel(turn)` raises `Cancelled` into the generator, bound to its session, before
+  anything else runs.
 
-The policy is `_pick` / `_share` / `fits`; a subclass can replace it (a throughput policy for lock-step rollouts has
-no deadlines and would fill shared units instead).
+A policy is one method, `pick(sched, heads, now)`: it returns a turn, a group of turns at the same shared unit, or
+nothing and when to ask again; it reads the scheduler's `heads()`, `expected()`, `active()`, `est`, `service()` and
+`shared_est()`. Another workload replaces the policy and nothing else: rollouts in lock step have no deadlines, and
+their policy runs a shared unit when every session waits at it (`LockStep` in `tests/test_stage_scheduler.py`, a
+dozen lines).
 
 ## Robot clock
 
 `next_arrival(prev_arrival, delivered, period, turnaround)` predicts a robot's next request for `expect`.
 `place_phase(now, others, period, service, max_hold)` returns how long to hold a chunk that has no deadline so that
 the robot's later requests fall between the other robots' (two robots whose arrivals are closer than one request's
-service time make one of them wait every period).
+service time make one of them wait every period). `others` is a time on each other robot's request grid: the backend
+keeps one for every robot that plays chunks, also while that robot's request is being served (it is then no longer
+"expected", and a phase placed without it lands on it and stays there).
 
 ## Ora fleet backend
 
@@ -94,7 +101,9 @@ python examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafter <Ora-DFlash2-N
 A request is a turn of units `observe`, then `act` (shared) or reasoning rounds. After a reasoning turn the client
 sends the same frame again: that turn is computed ahead as an `IDLE` turn under a capsule and cancelled (state and
 random stream restored) if another frame arrives. After a shared action turn each robot's tail rows run as an `IDLE`
-turn of its own session. Every episode has its own random stream, seeded from the client's episode seed.
+turn of its own session. Every episode has its own random stream, seeded from the client's episode seed. A
+speculative turn that fails is rolled back; if the rollback itself fails, that episode refuses requests until it is
+reset, and the other robots are served as before.
 
 ## Measurements
 
