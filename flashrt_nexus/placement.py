@@ -11,8 +11,9 @@ a request, the widths a stage is shared at -- and has none of its own:
 
   cost    of one request up to its answer: its stages, each alone (the last one up to where the answer goes out)
   busy    the worker's time for one request of each of n clients, plus the stages that follow an answer off its
-          deadline. A request whose stages are all shared runs in calls as wide as the provider allows; otherwise
-          every stage counts n times (a shared stage behind an unshared one is shared only when turns meet)
+          deadline (those the worker has run: one it never ran is no time of its own, and its estimate a seed).
+          A request whose stages are all shared runs in calls as wide as the provider allows; otherwise every
+          stage counts n times (a shared stage behind an unshared one is shared only when turns meet)
   load    busy per period (clients of one period); the clients' own busy / period summed when periods differ
   wait    what a request may find in its way: nothing when the client is alone; one stage that cannot be interrupted
           when the clients' requests can be kept apart (one period: the fleet places their phases); every other
@@ -98,8 +99,8 @@ def busy(w: WorkerState, n: int = 1) -> float:
     shared (the clients' requests are then meant to run together); a shared stage behind an unshared one is shared
     when turns happen to meet, which admission must not count on -- it keeps them apart."""
     together = all(s in w.shared for s in w.request)
-    return (sum(stage_time(w, s, n if together else 1) * (1 if together else n) for s in w.request)
-            + n * sum(w.est.get(s, 0.0) for s in w.idle))
+    after = sum(w.est.get(s, 0.0) for s in w.idle if w.measured.get(s, 0) > 0)   # only what ran on this worker
+    return sum(stage_time(w, s, n if together else 1) * (1 if together else n) for s in w.request) + n * after
 
 
 def load(w: WorkerState, clients=None) -> float:
@@ -122,15 +123,25 @@ def wait(w: WorkerState, clients) -> float:
     return (len(clients) - 1) * cost(w)
 
 
+def why_not(w: WorkerState, d: Demand, load_max: float = 0.8) -> str | None:
+    """Why `d` cannot be added to the worker's clients, in words with the figures; None when it can."""
+    if w.free < 1:
+        return "no session left"
+    cs = [*w.clients, d]
+    ld = load(w, cs)
+    if ld > load_max:
+        return f"load {ld:.2f} > {load_max:.2f} with {len(cs)} client{'s' if len(cs) > 1 else ''}"
+    need = cost(w) + wait(w, cs)
+    tight = min(cs, key=lambda x: x.due)
+    if need > tight.due:
+        return (f"an answer may take {need * 1e3:.0f} ms (request {cost(w) * 1e3:.0f} + waiting {wait(w, cs) * 1e3:.0f}), "
+                f"due in {tight.due * 1e3:.0f} ms")
+    return None
+
+
 def fits(w: WorkerState, d: Demand, load_max: float = 0.8) -> bool:
     """`d` can be added to the worker's clients."""
-    if w.free < 1:
-        return False
-    cs = [*w.clients, d]
-    if load(w, cs) > load_max:
-        return False
-    c, wt = cost(w), wait(w, cs)
-    return all(c + wt <= x.due for x in cs)
+    return why_not(w, d, load_max) is None
 
 
 def place(workers, d: Demand, policy: str = "spread", load_max: float = 0.8):

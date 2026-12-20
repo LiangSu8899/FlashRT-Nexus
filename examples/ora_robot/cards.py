@@ -16,7 +16,7 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # flashrt_nexus
 
-from flashrt_nexus.placement import Demand, WorkerState, cost, load, place, settled  # noqa: E402
+from flashrt_nexus.placement import Demand, WorkerState, cost, load, place, settled, why_not  # noqa: E402
 
 TURNAROUND_MS, STARTUP_MS = 12.0, 37.0
 
@@ -120,10 +120,11 @@ def front(a):
     if loose:
         print(f"warning: the figures of GPU {loose} still hold seeded values (too few requests measured: --warm)", flush=True)
     w0 = cards[0].state
-    stages = {k: round(v * 1e3, 1) for k, v in sorted(w0.est.items()) if k in (*w0.request, *w0.idle, w0.request[-1] + ":answer")}
+    shown = (*w0.request, w0.request[-1] + ":answer", *(k for k in w0.idle if w0.measured.get(k, 0)))
+    stages = {k: round(v * 1e3, 1) for k, v in sorted(w0.est.items()) if k in shown}
     print(f"{len(cards)} workers ready in {time.perf_counter() - t0:.0f} s; {w0.id}: stages (ms) {stages}, a request alone "
           f"{cost(w0) * 1e3:.1f} ms to its answer", flush=True)
-    placed, refused = {}, []                 # robot -> card index
+    placed, refused, reasons = {}, [], {}    # robot -> card index; robots no card takes, and why
     for i, d in enumerate(demands):
         if a.no_admission:
             k = i % len(cards)
@@ -132,6 +133,8 @@ def front(a):
             k = None if w is None else next(j for j, c in enumerate(cards) if c.state is w)
         if k is None:
             refused.append(i)
+            best = min(cards, key=lambda c: load(c.state, [*c.state.clients, d]))     # the card nearest to taking it
+            reasons[i] = f"GPU {best.gpu}: {why_not(best.state, d, a.load_max)}"
             continue
         placed[i] = k
         cards[k].state.clients.append(d)
@@ -151,6 +154,10 @@ def front(a):
         c.p.wait(timeout=60)
     print(f"robots asked {len(demands)}, admitted {len(placed)}, refused {len(refused)}"
           + (" (no admission: dealt out in turn)" if a.no_admission else f" (placement {a.placement}, load <= {a.load_max})"))
+    for i in refused:
+        d = demands[i]
+        print(f"  refused robot {i} (a request every {d.period * 1e3:.0f} ms, due in {d.due * 1e3:.0f} ms): no card takes it; "
+              f"the nearest, {reasons[i]}")
     tot_req = tot_late = 0
     for k, c in enumerate(cards):
         mine = sorted(i for i in placed if placed[i] == k)
@@ -171,28 +178,35 @@ def front(a):
         print(f"all admitted robots: {tot_req} action requests, {100 * (1 - tot_late / tot_req):.1f}% on time", flush=True)
     if a.json:
         json.dump(dict(placed={str(i): cards[k].gpu for i, k in placed.items()}, refused=refused, results=results,
-                       demands=[(d.period, d.due) for d in demands]), open(a.json, "w"))
+                       reasons={str(i): r for i, r in reasons.items()}, demands=[(d.period, d.due) for d in demands],
+                       load={str(c.gpu): load(c.state) for c in cards}, request_s=cost(w0)), open(a.json, "w"))
     print("ORA_CARDS_DONE", flush=True)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--policy", required=True)
-    ap.add_argument("--drafter", default=None)
-    ap.add_argument("--gpus", default="0")
-    ap.add_argument("--robots", type=int, default=1)
+    ap.add_argument("--policy", required=True, help="the Ora policy checkpoint directory")
+    ap.add_argument("--drafter", default=None, help="the DFlash 2 drafter directory (reasoning text)")
+    ap.add_argument("--gpus", default="0", help="the cards, one worker process each: 0,1,2,3")
+    ap.add_argument("--robots", type=int, default=1, help="robots on the clock of --period-ms / --budget-ms")
     ap.add_argument("--mix", default=None, help="more robots on other clocks: PERIOD:BUDGETxN[,...] (ms)")
-    ap.add_argument("--camera", default="450x600,450x600,450x600")
-    ap.add_argument("--period-ms", type=float, default=1000 * 5 / 30)
-    ap.add_argument("--budget-ms", type=float, default=340 / 3, help="a chunk is due this long after the previous one started")
-    ap.add_argument("--chunks", type=int, default=60)
-    ap.add_argument("--sessions", type=int, default=3, help="sessions a worker keeps (its most robots)")
-    ap.add_argument("--warm", type=int, default=40, help="chunks a worker runs alone to measure its stages")
-    ap.add_argument("--placement", default="spread")
-    ap.add_argument("--load-max", type=float, default=0.8)
-    ap.add_argument("--no-admission", action="store_true")
-    ap.add_argument("--log-dir", default=None)
-    ap.add_argument("--json", default=None)
+    ap.add_argument("--camera", default="450x600,450x600,450x600", help="the cameras' HEIGHTxWIDTH, in model order")
+    ap.add_argument("--period-ms", type=float, default=1000 * 5 / 30, help="a robot asks this often (default: 5 steps at 30 Hz)")
+    ap.add_argument("--budget-ms", type=float, default=340 / 3,
+                    help="a chunk is due this long after the previous one started; less 12 ms of capture and "
+                         "transport that is when its answer is due")
+    ap.add_argument("--chunks", type=int, default=60, help="chunks every robot plays")
+    ap.add_argument("--sessions", type=int, default=3, help="sessions a worker keeps: the most robots a card takes, whatever its load")
+    ap.add_argument("--warm", type=int, default=40, help="chunks a worker runs alone first, until its stage times are its own measurements")
+    ap.add_argument("--placement", default="spread", choices=("spread", "pack"),
+                    help="among the cards that can take a robot: the least loaded (spread) or the most loaded (pack: "
+                         "keeps cards empty for robots that need one alone)")
+    ap.add_argument("--load-max", type=float, default=0.8,
+                    help="the share of a card's time its robots' requests may take; the rest absorbs reasoning turns "
+                         "and stages that ran long")
+    ap.add_argument("--no-admission", action="store_true", help="refuse nobody: deal the robots out to the cards in turn (the comparison)")
+    ap.add_argument("--log-dir", default=None, help="the workers' logs (card<N>.log)")
+    ap.add_argument("--json", default=None, help="write placements, refusals with their reasons and per-robot results here")
     ap.add_argument("--worker", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args()
     worker(a) if a.worker else front(a)

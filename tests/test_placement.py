@@ -7,7 +7,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from flashrt_nexus.fleet import ChunkClock, Fleet  # noqa: E402
-from flashrt_nexus.placement import Demand, WorkerState, busy, cost, fits, load, place, settled, stage_time, wait  # noqa: E402
+from flashrt_nexus.placement import (Demand, WorkerState, busy, cost, fits, load, place, settled, stage_time,  # noqa: E402
+                                     wait, why_not)
 
 # a turn-shaped provider as measured on one A800 (Ora, INT8 long rows): a long unshared stage, a short shared one
 ORA = dict(request=("observe", "act"), idle=("tail",), shared={"act": (2, 3, 4)},
@@ -21,7 +22,8 @@ SLOW = Demand(period=1 / 3, due=0.2147)
 
 
 def worker(i, spec, clients=(), free=4):
-    return WorkerState(id=str(i), clients=list(clients), free=free, **spec)
+    """A worker that has measured every stage of its table."""
+    return WorkerState(id=str(i), clients=list(clients), free=free, measured={k: 30 for k in spec["est"]}, **spec)
 
 
 class Costs(unittest.TestCase):
@@ -29,6 +31,8 @@ class Costs(unittest.TestCase):
         w = worker(0, ORA)
         self.assertAlmostEqual(cost(w), 0.077 + 0.021)                 # the action is out before its stage ends
         self.assertAlmostEqual(busy(w), 0.077 + 0.026 + 0.0002)        # the worker's time includes what follows
+        w.measured["tail"] = 0                                          # ... once it has run here: not a seeded figure
+        self.assertAlmostEqual(busy(w), 0.077 + 0.026)
         self.assertAlmostEqual(cost(worker(0, PI05)), 0.0324)
 
     def test_shared_stages_cost_one_call_per_group(self):
@@ -127,8 +131,20 @@ class Placement(unittest.TestCase):
         self.assertEqual(got, ["0", "1", "0", "1"])
         self.assertIsNone(place(ws, SLOW))
 
+    def test_a_refusal_says_why(self):
+        w = worker(0, ORA)
+        self.assertIsNone(why_not(w, STATION))
+        w.clients.append(STATION)
+        self.assertRegex(why_not(w, STATION), r"^load \d\.\d\d > 0\.80 with 2 clients$")
+        self.assertEqual(fits(w, STATION), why_not(w, STATION) is None)
+        full = worker(1, ORA, free=0)
+        self.assertEqual(why_not(full, SLOW), "no session left")
+        tight = Demand(STATION.period * 4, 0.04)                      # asks rarely, wants its answer at once
+        self.assertRegex(why_not(worker(2, ORA), tight), r"^an answer may take \d+ ms \(request \d+ \+ waiting 0\), due in 40 ms$")
+
     def test_settled_when_every_request_stage_was_measured_enough(self):
         w = worker(0, ORA)
+        w.measured = {}
         self.assertFalse(settled(w))                                   # nothing measured: seeds
         w.measured = {"observe": 25, "act": 12, "tail": 0}
         self.assertFalse(settled(w))
