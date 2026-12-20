@@ -72,9 +72,9 @@ The last two rows are the same front and the same robots with a slower model: no
 measured longer stages and the answers changed.
 
 **Long episodes.** Ora keeps the frame of every reasoning turn in its context, and a request gets longer with it: on
-an A800, 97 ms at 2.9 K rows of context and 108 ms at 12 K. Over 300 chunks the robots on the station's clock
-(due in 101 ms) were admitted on the first figure and late on the second: 41 % of their chunks on time, none
-stalled; the half-rate robots stayed at 100 % (3408 requests in all). Admission decides when the episode opens and
+an A800, 97 ms at 2.9 K rows of context and 101 ms at 7.6 K. Over 300 chunks the robots on the station's clock
+(due in 101 ms) were admitted on the first figure and ended on the second: 56 % of their chunks on time, none
+stalled; the half-rate robots stayed at 100 % (1740 requests in all). Admission decides when the episode opens and
 a robot does not move later: see Limits.
 
 ## The words
