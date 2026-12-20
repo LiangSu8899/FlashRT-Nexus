@@ -54,14 +54,14 @@ def load():
             "ora.inference.streaming.backend": stub}
     with patch.dict(sys.modules, mods):
         out = []
-        for name in ("provider", "session", "fleet"):
+        for name in ("targets", "provider", "session", "fleet"):
             spec = importlib.util.spec_from_file_location(name, ROOT / "examples" / "ora_robot" / f"{name}.py")
             mod = importlib.util.module_from_spec(spec)
             sys.modules[name] = mod
             spec.loader.exec_module(mod)
             out.append(mod)
-        del sys.modules["session"], sys.modules["provider"], sys.modules["fleet"]
-    return out[2]
+        del sys.modules["session"], sys.modules["provider"], sys.modules["fleet"], sys.modules["targets"]
+    return out[3]
 
 
 fleet = load()
@@ -535,7 +535,9 @@ class ProgramByCard(unittest.TestCase):
     def model(self, cap):
         spec = importlib.util.spec_from_file_location("provider_by_card", ROOT / "examples" / "ora_robot" / "provider.py")
         mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        with patch.object(sys, "path", [str(ROOT / "examples" / "ora_robot"), *sys.path]):
+            spec.loader.exec_module(mod)
+        sys.modules.pop("targets", None)
         torch = types.ModuleType("torch")
         torch.cuda = SimpleNamespace(get_device_capability=lambda device=None: cap)
         sm120 = types.ModuleType("flash_rt.models.ora.program_rtx")
