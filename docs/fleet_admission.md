@@ -89,71 +89,95 @@ a robot does not move later: see Limits.
   the scheduler measured for it on this card.
 - **Worker.** One model on one card with its scheduler, in a process of its own. The requests of the robots on a
   worker run one stage at a time; cards do not share anything.
-- **Load.** The share of a worker's time its robots' requests take: the time of one request of every robot, divided
-  by the period. Load 0.62 means the card computes requests 62 % of the time.
+- **Load.** The share of a worker's time its robots' requests take: the busy time of one request of every robot,
+  divided by the period. Load 0.62 means the card computes requests 62 % of the time.
 - **Admitted, refused.** An admitted robot gets a session on a card and keeps it for the episode. A refused robot
   gets nothing: no card could take it within the rules below. It was not served badly; it was not served.
 
 ## How the decision is made
 
-One request on an A800 (Ora, three cameras), as the worker measures it:
+Everything starts from one measurement: what a single request costs on this card. On an A800, for Ora with three
+cameras, the worker measures two stages:
 
 ```
 observe 77 ms  ->  act 26 ms (the action is out after 21 ms; the stage goes on for 5 ms)
-          answer after 98 ms          the card is busy for 103 ms
+
+the robot has its answer after   77 + 21 =  98 ms
+the card was busy for            77 + 26 = 103 ms
 ```
 
-A robot **fits** on a worker when all of these hold:
+A new robot is admitted onto a card when two rules hold, for it and for every robot already on that card.
 
-1. the worker has a session left;
-2. **load**: with the new robot, the requests take at most `load_max` (0.8) of the worker's time;
-3. **deadline**: for every robot on the worker, a request and what may be in its way end within what is due. Alone on
-   the card nothing is in the way. Next to robots of the same period one stage can be: the fleet places the robots'
-   phases apart, but a stage that has started cannot be interrupted (77 ms here).
+### Rule 1: the card must not be too busy
 
-Worked through for one A800:
+Add up the card's busy time for one request of every robot, and compare with how often they ask. Requests may take
+at most 80 % of the card's time (`load_max`); the rest is for what is not a request, such as a reasoning turn.
 
-| Robots on the card | Station's clock: every 166.7 ms, due in 101.3 ms | Half rate: every 333.3 ms, due in 214.7 ms |
+| Robots at half rate (each asks every 333 ms) | Busy time per 333 ms | Share of the card | |
+|---|---|---|---|
+| 1 | 103 ms | 31 % | fits |
+| 2 | 206 ms | 62 % | fits |
+| 3 | 309 ms | 93 % | **refused**: over 80 % |
+
+For a robot on the station's clock (every 166.7 ms) one request is already 62 % of the card, and two would be
+124 %: two requests do not fit in one period.
+
+### Rule 2: the slowest answer must still be in time
+
+A robot alone on a card gets its answer after 98 ms, every time. With a second robot on the card that is no longer
+true: its request can arrive just after the other robot's 77 ms stage has started, and a stage that has started
+cannot be interrupted.
+
+```
+robot A   |------ observe 77 ms ------|--- act ---|
+robot B   ^ its request arrives       |------ observe 77 ms ------|-- act --| answer
+          |<--- waits up to 77 ms --->|<------------- 98 ms --------------->|
+
+          B's answer comes up to 77 + 98 = 175 ms after its request
+```
+
+So a robot that shares a card must be able to wait 175 ms in the worst case, and that is compared with when its
+answer is due:
+
+| The robot's answer is due in | Alone on a card (98 ms) | Sharing a card (up to 175 ms) |
 |---|---|---|
-| 1 | load 103 / 166.7 = 0.62; answer in 98 ms: **fits** | load 0.31: **fits** |
-| 2 | load 1.24: **refused** (two requests do not fit in one period) | load 0.62; 98 + 77 = 175 ms: **fits** |
-| 3 | | load 0.93 > 0.8: **refused** |
+| 101 ms (the station's clock) | fits | **refused**: 175 ms is too late |
+| 215 ms (half rate) | fits | fits |
+| 150 ms (half rate, an impatient robot) | fits | **refused**: 175 ms is too late |
 
-`place()` then picks among the workers the robot fits on. No worker: the robot is refused, and `why_not()` gives the
-reason with the figures ("load 0.93 > 0.80 with 3 clients").
+The fleet does place the robots' requests apart in time, so the wait is usually much shorter than 77 ms; the rule
+uses the worst case because a late chunk is what it must exclude.
 
-### Does the test tell the truth?
+`place()` picks among the cards where both rules hold. No such card: the robot is refused, and `why_not()` gives the
+reason with the figures: `load 0.93 > 0.80 with 3 clients`, or
+`an answer may take 175 ms (request 98 + waiting 77), due in 150 ms`.
 
-The test was checked against what happens when it is ignored: 1 to 4 robots forced onto one A800 at four clocks,
-no admission, 54 action requests per robot.
+### Do the two rules tell the truth?
 
-| Clock: a request every / due in | Robots | Load | Request + waiting | The test says | Measured on time | Stalls |
-|---|---|---|---|---|---|---|
-| 166.7 ms / 101.3 ms (the station) | 1 | 0.62 | 98 ms | **fits** | 100.0 % | 0 of 54 |
-|  | 2 | 1.24 | 175 ms | refused: load, deadline | 8.3 % | 49 of 108 |
-|  | 3 | 1.85 | 175 ms | refused: load, deadline | 15.4 % | 107 of 162 |
-|  | 4 | 2.47 | 175 ms | refused: load, deadline | 10.2 % | 173 of 216 |
-| 250 ms / 158 ms | 1 | 0.41 | 98 ms | **fits** | 100.0 % | 0 of 54 |
-|  | 2 | 0.82 | 175 ms | refused: load, deadline | 88.0 % | 0 of 108 |
-|  | 3 | 1.24 | 175 ms | refused: load, deadline | 54.9 % | 48 of 162 |
-|  | 4 | 1.65 | 175 ms | refused: load, deadline | 32.4 % | 128 of 216 |
-| 333.3 ms / 214.7 ms | 1 | 0.31 | 98 ms | **fits** | 100.0 % | 0 of 54 |
-|  | 2 | 0.62 | 175 ms | **fits** | 100.0 % | 0 of 108 |
-|  | 3 | 0.93 | 175 ms | refused: load | 97.5 % | 0 of 162 |
-|  | 4 | 1.24 | 175 ms | refused: load | 11.1 % | 171 of 216 |
-| 500 ms / 328 ms | 1 | 0.21 | 98 ms | **fits** | 100.0 % | 0 of 54 |
-|  | 2 | 0.41 | 175 ms | **fits** | 100.0 % | 0 of 108 |
-|  | 3 | 0.62 | 175 ms | **fits** | 100.0 % | 0 of 162 |
-|  | 4 | 0.82 | 175 ms | refused: load | 94.9 % | 5 of 216 |
+They were checked against what happens when they are ignored. One A800, admission off, 1 to 4 robots forced onto
+the card, four different clocks, 54 requests per robot. Each cell is the share of chunks that arrived on time;
+**✔ marks what the rules admit, ✘ what they refuse**.
 
-Every configuration the test admits ran 100 % on time with no stall. Every configuration it refuses lost requests:
-the best of them 97.5 %.
+| The robots ask every (answer due in) | 1 robot | 2 robots | 3 robots | 4 robots |
+|---|---|---|---|---|
+| 166.7 ms (101 ms): the station | ✔ 100 % | ✘ 8 % | ✘ 15 % | ✘ 10 % |
+| 250 ms (158 ms) | ✔ 100 % | ✘ 88 % | ✘ 55 % | ✘ 32 % |
+| 333.3 ms (215 ms): half rate | ✔ 100 % | ✔ 100 % | ✘ 97.5 % | ✘ 11 % |
+| 500 ms (328 ms) | ✔ 100 % | ✔ 100 % | ✔ 100 % | ✘ 94.9 % |
 
-Both rules are needed. Load alone: at 333.3 ms three robots meet every deadline on paper (175 ms against 214.7 ms)
-and are still late 2.5 % of the time at load 0.93. Deadline alone: two half-rate robots are at load 0.62, but if
-their answers are due in 150 ms instead of 214.7 ms, a request that waits for the other robot's stage takes 175 ms.
-Forced onto one card they were on time 52.8 % (one of the two: 7 %); with admission one is taken, runs 100 % on time,
-and the other is told `an answer may take 175 ms (request 98 + waiting 77), due in 150 ms`.
+Every ✔ ran 100 % on time, and none of them had a stall. No ✘ did: the best refused case still lost 2.5 % of its
+chunks. The refused cases closest to the line, and which rule draws it:
+
+| Forced configuration | Rule 1: share of the card | Rule 2: slowest answer against due | Measured |
+|---|---|---|---|
+| 2 robots every 250 ms | 82 %: over | 175 ms against 158 ms: too late | 88 % on time |
+| 3 robots every 333.3 ms | 93 %: over | 175 ms against 215 ms: fine | 97.5 % |
+| 4 robots every 500 ms | 82 %: over | 175 ms against 328 ms: fine | 94.9 %, 5 stalls |
+| 2 robots every 333.3 ms whose answers are due in 150 ms | 62 %: fine | 175 ms against 150 ms: too late | 52.8 % (one of the two: 7 %) |
+
+The last row is rule 2 on its own: the card is far from busy, and still one robot keeps finding the other's stage
+in its way. With admission on, one of the two is taken and runs 100 % on time; the other is refused with the
+second message above.
 
 ## Try it
 
@@ -197,8 +221,8 @@ all admitted robots: 420 action requests, 100.0% on time
 - `GPU 0 (load 0.62): robot 4 ...; robot 5 ...`: who went where, the load the card ended up with, and what each robot
   got: the time from request to answer (p50, p95) and the share of its requests that were on time. The four robots
   on the station's clock have a card each; the half-rate robots share cards in pairs. The second robot of a pair
-  sometimes waits for a stage of the first (p95 154 ms): that is the "request + waiting" of the test (up to
-  175 ms), and it is within the 215 ms due.
+  sometimes waits for a stage of the first (p95 154 ms): that is the waiting of rule 2 (175 ms in the worst
+  case), and it is within the 215 ms due.
 - `all admitted robots ... on time`: the on-time rate counts the admitted robots only. A refused robot does not
   appear in it; it is in the `refused` count.
 
@@ -215,8 +239,8 @@ Every setting is an argument of `place()` / `fits()` or of the example; there is
 | Warm-up | `--warm 40` | `settled(worker, least=20)` | A new worker serves alone until every stage of a request was measured 20 times. Before that its figures are the provider's seeds, measured on some other card. |
 | No admission | `--no-admission` | do not call `place()` | Nobody is refused. For comparisons. |
 
-**Choosing the load bound.** In the table above, configurations at load 0.62 or less are on time and those at 0.82
-or more are not; 0.8 sits between. What the remaining 0.2 pays for is the work that is not a request: a reasoning
+**Choosing the load bound.** In the check above, every configuration at 62 % of the card or less is on time and
+those at 82 % or more are not; 0.8 sits between. What the remaining 0.2 pays for is the work that is not a request: a reasoning
 turn (Ora thinks in words for 100 to 400 ms a few times per episode) and the growth of a request with the episode's
 context (on an A800, 94 ms with 1028 rows in context, 97 ms with 2884). A model that never reasons and whose
 requests do not grow can run closer to 1; raise the bound and watch the on-time rate of the admitted robots. The
