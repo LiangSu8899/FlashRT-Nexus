@@ -18,6 +18,7 @@ TensorRT-LLM and SGLang servers): the steps a server's hello does not declare ar
   chat no frame    a message without an observation (chat_attachments)
   chat image       ... with an uploaded image; then one with an image and an observation
   chat video       ... with an uploaded video (an animated GIF made here), sampled at 2 frames a second
+  other cameras    a second episode that declares cameras of another size (a server with max_image_tokens)
 
 usage: protocol_probe.py --url ws://127.0.0.1:18371 [--prompt TEXT] [--seed 0] [--text-temperature 0.1] [--no-video]
 Exit status 1 when a step did not get what the protocol promises."""
@@ -61,11 +62,11 @@ def clip(seed, frames=16, width=224, height=160) -> bytes:
     return buf.getvalue()
 
 
-def frames(hello, seed):
+def frames(hello, seed, shapes=None):
     from PIL import Image
     rng = np.random.default_rng(seed)
     out = []
-    for h, w, _ in hello["camera_shapes"]:
+    for h, w, _ in shapes or hello["camera_shapes"]:
         a = np.kron(rng.integers(0, 256, (h // 30 + 1, w // 30 + 1, 3), dtype=np.uint8),
                     np.ones((30, 30, 1), np.uint8))[:h, :w]
         buf = io.BytesIO()
@@ -216,8 +217,23 @@ async def main():
             await p.to_action("after media", f0, 10)
         if not p.closed:
             await p.send("close_episode")
-    print("PROBE", "FAILED: " + ", ".join(p.failed) if p.failed else "OK", flush=True)
-    sys.exit(1 if p.failed else 0)
+    failed = list(p.failed)
+    if hello.get("max_image_tokens"):          # cameras of another size, declared by the episode
+        shapes = [[360, 480, 3]] * len(hello["camera_shapes"])
+        async with websockets.connect(a.url, max_size=None, open_timeout=120, ping_timeout=180) as ws:
+            hello2 = msgpack.unpackb(await ws.recv(), raw=False)
+            p = Probe(ws, hello2, a)
+            g0, g1 = frames(hello2, a.seed, shapes), frames(hello2, a.seed + 1, shapes)
+            await p.send("start_episode", prompt=a.prompt, robot_id="probe", action_space_id=hello2["action_space_id"],
+                         camera_shapes=shapes, debug_fields=True, seed=a.seed)
+            await p.turn("other cameras", ("text", "action"), g0, 0)
+            await p.to_action("... same frame", g0, 0)
+            await p.to_action("... next frame", g1, 1)
+            if not p.closed:
+                await p.send("close_episode")
+        failed += p.failed
+    print("PROBE", "FAILED: " + ", ".join(failed) if failed else "OK", flush=True)
+    sys.exit(1 if failed else 0)
 
 
 if __name__ == "__main__":

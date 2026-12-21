@@ -237,7 +237,7 @@ class OraProvider:
             reuse = client.vision.matches(images)
             kw = {} if chat is None else dict(text=chat["text"], reply="think" if chat["thinking"] else "direct")
             route = m.observe(images, state, prompt=client.prompt if m.opening else None, timing=tm,
-                              reuse_vision=reuse, **kw)
+                              reuse_vision=reuse, other_cameras=True, **kw)
             if not reuse:
                 client.vision.keep(images)
         if prefill is not None:                # an authored assistant turn: appended, nothing decoded
@@ -291,16 +291,23 @@ class OraProvider:
             m.finish_done()
             return "done"
         emit("route", action=False, token=route)
-        m.think_begin(**text_opts)            # with observe(): the turn's rows are still in the model's buffers
         show, rounds = TextDisplay(L), 0
-        while not m.think_done():
-            yield fleet.unit("round", TEXT)
-            piece = show.feed(m.think_round())
-            rounds += 1
+
+        def said(new):
+            piece = show.feed(new)
             if piece is not None:
                 emit("text", tokens=piece[0], text=piece[1])
-        yield fleet.unit("think_end", TEXT)
-        r = m.think_end(timing=tm)
+        if getattr(m, "drafter", True) is None:    # a policy served without its drafter: the serial decoder, one stage
+            yield fleet.unit("think_end", TEXT)
+            r = m.think(on_tokens=said, timing=tm, **text_opts)
+        else:
+            m.think_begin(**text_opts)        # with observe(): the turn's rows are still in the model's buffers
+            while not m.think_done():
+                yield fleet.unit("round", TEXT)
+                said(m.think_round())
+                rounds += 1
+            yield fleet.unit("think_end", TEXT)
+            r = m.think_end(timing=tm)
         client.physical += len(r.tokens)
         if self.log_text:
             print(f"{'CHAT' if chat is not None else 'TEXT'}_TURN tokens={len(r.tokens)} cycles={rounds} "

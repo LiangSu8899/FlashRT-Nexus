@@ -153,7 +153,8 @@ class FakeModel:
         self.active.update(cap, name=name)
         self.log.append((name, "restore"))
 
-    def observe(self, images, state, prompt=None, timing=None, reuse_vision=False, text=None, reply=None):
+    def observe(self, images, state, prompt=None, timing=None, reuse_vision=False, text=None, reply=None,
+                other_cameras=False):
         s = self.active
         if self.gate is not None:
             self.gate.wait(5)
@@ -336,6 +337,20 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
                          [dict(temperature=0.1, top_k=10, keep_done=True)])
         # another action top-k is the turn's own: its slots run for it alone, the model's stays what it is
         self.assertEqual([x for x in self.m.log if x[1] == "act"], [("a", "act", 7), ("a", "act"), ("a", "act")])
+
+    async def test_a_policy_without_its_drafter_decodes_text_serially(self):
+        (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1, speculate=False)
+        self.m.drafter = None
+
+        def think(on_tokens=None, timing=None, **options):
+            self.m.log.append(("a", "serial", options))
+            on_tokens([7]); on_tokens([7])
+            return SimpleNamespace(tokens=[7, 7], route="text")
+        self.m.think = think
+        e = await self.infer(a, obs(1, text_temperature=0.4, text_top_k=3))
+        self.assertEqual(self.kinds(e), ["BackendRouteEvent"] + ["BackendTextDeltaEvent"] * 2)
+        self.assertIn(("a", "serial", dict(temperature=0.4, top_k=3, keep_done=True)), self.m.log)
+        self.assertFalse([x for x in self.m.log if x[1] == "round"])
 
     async def test_a_turn_with_its_own_action_top_k_is_not_shared(self):
         a, b = await self.start(lambda s: "action", speculate=False)
