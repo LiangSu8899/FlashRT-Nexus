@@ -104,6 +104,9 @@ def main():
     ap.add_argument("--max-image-tokens", type=int, default=4096, help="episodes may declare cameras within this")
     ap.add_argument("--action-temperature", type=float, default=0.05)
     ap.add_argument("--action-top-k", type=int, default=25)
+    ap.add_argument("--text-temperature", type=float, default=0.0,
+                    help="reasoning / chat text: 0 = greedy, above 0 = top-k samples at this temperature")
+    ap.add_argument("--text-top-k", type=int, default=10)
     ap.add_argument("--startup-warmup-turns", type=int, default=3)
     ap.add_argument("--startup-warmup-prompt", default=None)
     ap.add_argument("--no-graphs", action="store_true")
@@ -133,6 +136,7 @@ def main():
                       action_temperature=a.action_temperature, action_top_k=a.action_top_k)
     if tuple(keys) != model.L.CAMERAS:
         raise ValueError(f"cameras must be {model.L.CAMERAS} in this order")
+    model.set_text_sampling(a.text_temperature, a.text_top_k)       # an observation's own options override these
     robot = get_robot_config(a.embodiment_id)
     norm_stats = NormStatsRegistry.from_json(str(a.policy / "norm_stats.json")).get(a.embodiment_id)
     cfg = json.loads((a.policy / "ora_config.json").read_text())
