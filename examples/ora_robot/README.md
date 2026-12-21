@@ -24,6 +24,8 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
   (`python targets.py 9.0` prints `sm90 fp8 mixed`).
 - `robots.py`: virtual robots on a chunk-playing robot's clock, with recorded observation streams or drawn frames
   (a load generator for any Ora streaming server).
+- `protocol_probe.py`: one episode through the protocol's turns against any Ora streaming server (decode options,
+  proprioception options, operator chat), printing what the server answered.
 - `fleet_run.py`: the same robots in process (no network, no official package): what one card carries and the stage
   times its scheduler measures.
 - `cards.py`: several cards. A worker process per card and a front that admits, places or refuses every robot from
@@ -41,6 +43,22 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
   - otherwise the capsule is restored and the turn runs normally.
 - **Sampling controls.** The adaptive action temperature, the repeat guard and the preserved context live in the
   model as device scalars, so a capsule carries them.
+
+## What of the protocol is served
+
+| Part of the official protocol | This backend |
+|---|---|
+| Observations, routes, reasoning text, action chunks, task done, debug fields | served |
+| Decode options per observation (`temperature` / `top_k`, `text_*`, `action_*`) | served, resolved as the official backends do (the field of its kind, else the common one, else the server's). The action top-k is the model's, fixed when the server starts |
+| Reasoning text at a temperature | served: the program samples (top-k 1 to 64); with the drafter each verify round is speculative sampling against its drafts, so the text is distributed as the target's own samples |
+| Proprioception options | served: the turn without its state text; the training noise by the official function |
+| Operator chat on an observation (`user_chat`) | served: the reply is forced through the text route and never holds task-done; the first message of a chat stands on its frame, the following ones are text alone until an action turn; the message's frame is expected again afterwards and its turn computed ahead |
+| Chat replies without reasoning | served |
+| Chat attachments, chat without an observation, video sampling, externally authored plans, action-turn overrides | not served (the hello message's flags say so) |
+
+With several robots a chat message is a turn of its robot's episode that answers no chunk request
+(`Lease.aside`): the robot is at rest while it is answered and the reply's verify rounds are scheduled among the
+other robots' stages like reasoning.
 
 ## Prerequisites
 
@@ -68,7 +86,10 @@ The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-u
 - `--no-graphs`: eager turns;
 - `--no-speculate`: no speculative re-sent turn;
 - `--serial-jpeg`: the official one-after-another decode;
-- `--action-temperature`, `--action-top-k`, `--max-context-tokens`.
+- `--action-temperature`, `--action-top-k`, `--text-temperature` (0: greedy text), `--text-top-k`,
+  `--max-context-tokens`.
+
+`python protocol_probe.py --url ws://127.0.0.1:23171` walks a running server through the table above.
 
 ## Several robots
 
