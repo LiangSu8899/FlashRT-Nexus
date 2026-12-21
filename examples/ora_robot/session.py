@@ -183,7 +183,7 @@ class OraFlashRtSession:
         req = model_request(prefill.observation, self.ctx)
         reuse = self.vision.matches(req["images"])
         m.observe(req["images"], req["state"], prompt=self.ctx.prompt if m.opening else None, timing={},
-                  reuse_vision=reuse)
+                  reuse_vision=reuse, other_cameras=True)
         if not reuse:
             self.vision.keep(req["images"])
         m.append_assistant(suffix)
@@ -203,7 +203,7 @@ class OraFlashRtSession:
             used = m.sampling_state()
             tm = {}
             reuse = self.vision.matches(req["images"])     # (a chat message of text alone encoded no frames)
-            route = m.observe(req["images"], req["state"], timing=tm, reuse_vision=reuse)
+            route = m.observe(req["images"], req["state"], timing=tm, reuse_vision=reuse, other_cameras=True)
             if not reuse:
                 self.vision.keep(req["images"])
             if m.L.is_action(route):
@@ -282,7 +282,7 @@ class OraFlashRtSession:
             reuse = self.vision.matches(req["images"])
             kw = {} if chat is None else dict(text=chat.text, reply="think" if chat.enable_thinking else "direct")
             route = m.observe(req["images"], req["state"], prompt=self.ctx.prompt if m.opening else None, timing=tm,
-                              reuse_vision=reuse, **kw)
+                              reuse_vision=reuse, other_cameras=True, **kw)
             if not reuse:
                 self.vision.keep(req["images"])
         self.physical += m.turn_rows if rows is None else rows
