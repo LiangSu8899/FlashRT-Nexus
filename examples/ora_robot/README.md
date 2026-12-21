@@ -24,8 +24,11 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
   (`python targets.py 9.0` prints `sm90 fp8 mixed`).
 - `robots.py`: virtual robots on a chunk-playing robot's clock, with recorded observation streams or drawn frames
   (a load generator for any Ora streaming server).
-- `protocol_probe.py`: one episode through the protocol's turns against any Ora streaming server (decode options,
-  proprioception options, operator chat), printing what the server answered.
+- `protocol_probe.py`: the protocol's turns against any Ora streaming server (decode options, proprioception
+  options, operator chat with and without media, an authored plan, an episode with other cameras), printing what
+  the server answered.
+- `media.py`: the host side of media turns with Ora's own code (the checkpoint's adapter): a chat with an uploaded
+  image or video, an authored plan's tokens, a video's cost.
 - `fleet_run.py`: the same robots in process (no network, no official package): what one card carries and the stage
   times its scheduler measures.
 - `cards.py`: several cards. A worker process per card and a front that admits, places or refuses every robot from
@@ -46,19 +49,24 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
 
 ## What of the protocol is served
 
+Everything the official TensorRT-LLM and SGLang backends serve:
+
 | Part of the official protocol | This backend |
 |---|---|
 | Observations, routes, reasoning text, action chunks, task done, debug fields | served |
-| Decode options per observation (`temperature` / `top_k`, `text_*`, `action_*`) | served, resolved as the official backends do (the field of its kind, else the common one, else the server's). The action top-k is the model's, fixed when the server starts |
-| Reasoning text at a temperature | served: the program samples (top-k 1 to 64); with the drafter each verify round is speculative sampling against its drafts, so the text is distributed as the target's own samples |
-| Proprioception options | served: the turn without its state text; the training noise by the official function |
-| Operator chat on an observation (`user_chat`) | served: the reply is forced through the text route and never holds task-done; the first message of a chat stands on its frame, the following ones are text alone until an action turn; the message's frame is expected again afterwards and its turn computed ahead |
+| Decode options per observation (`temperature` / `top_k`, `text_*`, `action_*`) | resolved as the official backends do (the field of its kind, else the common one, else the server's). An action top-k other than the server's is that turn's own: its action slots run eagerly and are not shared with other robots |
+| Reasoning text at a temperature | the program samples (top-k 1 to 64); with the drafter each verify round is speculative sampling against its drafts, so the text is distributed as the target's own samples |
+| Proprioception options | the turn without its state text; the training noise by the official function |
+| Operator chat on an observation (`user_chat`) | the reply is forced through the text route and never holds task-done; the first message of a chat stands on its frame, the following ones are text alone until an action turn; the message's frame is expected again afterwards and its turn computed ahead |
 | Chat replies without reasoning | served |
-| Chat attachments, chat without an observation, video sampling, externally authored plans, action-turn overrides | not served (the hello message's flags say so) |
+| Chat with an uploaded image or video, chat without an observation, video sampling controls, the video cost estimate | lowered by the checkpoint's own adapter (`media.py` calls Ora's `prepare_media_chat`, off the worker thread), then appended as the model's `observe_prefix` takes it: media tokens of any size, the training K / V lifetimes of a video's patches |
+| Externally authored plans (`assistant_prefill`) | the observation, then the authored assistant turn appended without decoding |
+| Episodes that declare their own cameras (within `--max-image-tokens`) | served on the model's general vision path (slower than the server's own cameras, which run from the captured graph) |
+| Action-turn overrides (`minimum_action_turns`) | not served, as by the official backends |
 
-With several robots a chat message is a turn of its robot's episode that answers no chunk request
-(`Lease.aside`): the robot is at rest while it is answered and the reply's verify rounds are scheduled among the
-other robots' stages like reasoning.
+With several robots a chat message or an authored plan is a turn of its robot's episode that answers no chunk
+request (`Lease.aside`): the robot is at rest while it is answered and the reply's verify rounds are scheduled among
+the other robots' stages like reasoning. A policy served without its drafter decodes text serially, as one stage.
 
 ## Prerequisites
 
