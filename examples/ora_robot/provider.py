@@ -24,9 +24,9 @@ else:   # run as a file
 
 
 def ora_model(policy, drafter=None, camera_shapes=((450, 600),) * 3, device="cuda", **kw):
-    """FlashRT's Ora program for the card (targets.py): `OraRtx` on SM 12.0 (RTX 50, RTX PRO Blackwell), `OraRtxSm90`
-    on SM 9.0 (H100 / H200), `OraRtxSm80` on SM 8.0 (A100 / A800). The provider below only uses what they share (the
-    program is one, the hardware parts differ)."""
+    """FlashRT's Ora program for the card (targets.py): `OraRtx` on SM 12.0 (RTX 50, RTX PRO Blackwell), `OraThor` on
+    SM 11.0 (Jetson AGX Thor), `OraRtxSm90` on SM 9.0 (H100 / H200), `OraRtxSm80` on SM 8.0 (A100 / A800). The provider
+    below only uses what they share (the program is one, the hardware parts differ)."""
     import torch
     Program = program_class(torch.cuda.get_device_capability(device))
     return Program(policy, drafter, camera_shapes=camera_shapes, device=device, **kw)

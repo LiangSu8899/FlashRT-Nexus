@@ -45,6 +45,7 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
 ## Prerequisites
 
 - FlashRT with `libflashrt_hybrid_sm120.so` built for SM 12.0 (FlashRT `docs/ora_rtx_sm120.md`), with
+  `libflashrt_hybrid_sm110.so` and the `thor-fa4` extra on Jetson AGX Thor (`docs/ora_thor_sm110.md`), with
   `libflashrt_hybrid_sm90.so` on an H100 / H200 (`docs/ora_rtx_sm90.md`), or with `libflashrt_hybrid_sm80.so` on an
   A100 / A800 (`docs/ora_rtx_sm80.md`); `provider.ora_model` picks the program by the card.
 - The `Amazon-FAR/Ora-NVFP4` policy and `Amazon-FAR/Ora-DFlash2-NVFP4` drafter; on an H100 / H200 also the
@@ -195,3 +196,4 @@ above.
 | First request of an episode (median) | 253 ms | 162 ms | 1.56x |
 | Model time per episode (median) | 11.9 s | 6.1 s | 1.94x |
 | **Task success** | **12 / 15** | **12 / 15** | |
+
