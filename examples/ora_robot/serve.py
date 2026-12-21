@@ -150,6 +150,16 @@ def main():
                                speculate=not a.no_speculate, batch=not a.no_batch, host=host) if fleet
                else OraFlashRtBackend(model, speculate=not a.no_speculate, host=host))
 
+    def adapter():   # the checkpoint's adapter (media chats, authored plans), loaded while the model warms up
+        try:
+            host.get()
+        except Exception as e:
+            backend.host = None      # the hello message then says these turns are not served
+            print(f"ORA_NATIVE_ADAPTER unavailable ({type(e).__name__}: {e}): chats with media and authored plans "
+                  f"are not served", flush=True)
+    loading = threading.Thread(target=adapter, name="ora-adapter", daemon=True)
+    loading.start()
+
     def image_tokens(shape):
         h, w = smart_resize(shape[0], shape[1], model.L.patch * model.L.merge)
         return (h // model.L.patch) * (w // model.L.patch) // model.L.merge ** 2
@@ -182,16 +192,9 @@ def main():
             else:
                 await loop.run_in_executor(backend.ex, model.capture_all)
             await warm(tuple(shapes))
+        await asyncio.get_running_loop().run_in_executor(None, loading.join)   # the adapter, loaded meanwhile
         print(f"ORA_NATIVE_READY load+warm {time.perf_counter() - t0:.1f} s, "
               f"allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB", flush=True)
-
-        def adapter():   # the checkpoint's adapter (media chats, authored plans): a few seconds, off every turn's path
-            try:
-                host.get()
-            except Exception as e:
-                print(f"ORA_NATIVE_ADAPTER unavailable ({type(e).__name__}: {e}): chats with media and authored "
-                      f"plans will fail with this error", flush=True)
-        threading.Thread(target=adapter, name="ora-adapter", daemon=True).start()
         await server.run()
 
     asyncio.run(serve())
