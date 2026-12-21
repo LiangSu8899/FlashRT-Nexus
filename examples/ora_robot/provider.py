@@ -5,6 +5,7 @@ Stages
   observe        cameras, vision tower, prefill of the observation, route (observe_rest: of a client at rest, with
                  the episode's prompt or a frame sent again; observe_ahead: of a predicted request, tower output reused)
   act            the action tokens; shared by 2..4 sessions in one call (`OraRtx.act_batch`), exact
+  act_own        the action tokens of a turn that asks for another top-k than the model's (never shared)
   tail           after a shared act: the turn's last rows and the adaptive sampling state
   round          one verify round of a text turn (reasoning, or an operator-chat reply)
   think_end      the end of a text turn
@@ -22,8 +23,10 @@ import numpy as np
 from flashrt_nexus.stage_scheduler import IDLE, TEXT
 
 if __package__:
+    from .media import media_tokens
     from .targets import program_class
 else:   # run as a file
+    from media import media_tokens
     from targets import program_class
 
 
@@ -127,13 +130,15 @@ class OraClient:
         self.vision = VisionCandidate()      # the frames of the last encoded observation (tower output reuse)
         self.physical = 0                    # rows computed so far in this episode
         self.chat_active = False             # an operator chat is under way: its next message is text alone
+        self.turns = 0                       # turns of this episode so far (the first one carries the task prompt)
+        self.resident = 0                    # rows the episode keeps (the model's preserved length after its last turn)
 
     def host(self) -> tuple:
         """The host values a rolled-back turn must give back (with the model's capsule)."""
-        return self.physical, self.chat_active
+        return self.physical, self.chat_active, self.turns, self.resident
 
     def set_host(self, host: tuple):
-        self.physical, self.chat_active = host
+        self.physical, self.chat_active, self.turns, self.resident = host
 
 
 class OraProvider:
@@ -144,12 +149,12 @@ class OraProvider:
     # ------------------------------------------------------------------------------------------ the contract
     def describe(self) -> dict:
         act = {"shared": (2, 3, 4), "exact": True, "after": "observe"} if self.batch else {}
-        return {"stages": {"observe": {}, "act": act, "tail": {}, "round": {}, "think_end": {}},
+        return {"stages": {"observe": {}, "act": act, "act_own": {}, "tail": {}, "round": {}, "think_end": {}},
                 "request": ("observe", "act"), "idle": ("tail",),
                 # first values (RTX PRO 6000); the scheduler replaces them with what it measures
                 "estimates": {"observe": 0.034, "observe_rest": 0.034, "observe_ahead": 0.024, "act": 0.017,
-                              "actx2": 0.019, "actx3": 0.021, "actx4": 0.023, "round": 0.008, "think_end": 0.004,
-                              "tail": 0.004}}
+                              "act_own": 0.020, "actx2": 0.019, "actx3": 0.021, "actx4": 0.023, "round": 0.008,
+                              "think_end": 0.004, "tail": 0.004}}
 
     def open_session(self, seed):
         return self.m.new_session(seed=0 if seed is None else seed)
@@ -191,7 +196,8 @@ class OraProvider:
         return float(t), (max(used[1] - 1, 0) if triggered else min(used[1] + 1, horizon - 1))
 
     def turn(self, fleet, client: OraClient, images, state, emit, text_temperature=None, action_temperature=None,
-             action_top_k=None, ahead: bool = False, text_top_k=None, chat: dict | None = None):
+             action_top_k=None, ahead: bool = False, text_top_k=None, chat: dict | None = None,
+             prefix: dict | None = None, prefill=None):
         """One request as stages (the scheduler binds the model to the client's session before each). emit(kind,
         **fields) is what the client should hear:
           route     action: bool, token
@@ -200,18 +206,31 @@ class OraProvider:
           debug     (sampling and context figures)  after the action: reading them waits for the device
           answered                                  the request is complete; the turn still has idle work (tail)
           done      token                           the task is done
-        Returns "action", "text", "chat" or "done". ahead: a predicted request; NotAhead is raised when it does not
-        act. state None: the turn has no state text. chat: {"text", "thinking"}, an operator's message: the reply
-        is text (the route is forced, task-done is not a token of it), reasoning first unless thinking is False; the
-        first message of a chat stands on the observation, the next ones are text alone until an action turn."""
+        Returns "action", "text", "chat", "prefill" or "done". ahead: a predicted request; NotAhead is raised when
+        it does not act. state None: the turn has no state text. chat: {"text", "thinking"}, an operator's message:
+        the reply is text (the route is forced, task-done is not a token of it), reasoning first unless thinking is
+        False; the first message of a chat stands on the observation, the next ones are text alone until an action
+        turn. prefix: a chat turn the host prepared (media.OraHost.prepare_media: uploaded media, or no observation)
+        instead of the frames. prefill: the tokens of an assistant turn written by someone else, appended after the
+        observation without decoding."""
         m, L = self.m, self.m.L
         t0 = time.perf_counter()
-        m.set_action_sampling(m.t_base0 if action_temperature is None else action_temperature, action_top_k)
+        m.set_action_sampling(m.t_base0 if action_temperature is None else action_temperature, None)
+        own_k = action_top_k if action_top_k not in (None, getattr(m, "k_action", None)) else None
         text_opts = {}
         if text_temperature is not None or text_top_k is not None or chat is not None:
             text_opts = dict(temperature=text_temperature, top_k=text_top_k, keep_done=chat is None)
         tm = {}
-        if chat is not None and client.chat_active:
+        rows = None
+        if prefix is not None:                 # the host's lowering: media tokens of any size, lifetime segments
+            reuse = False
+            tv = time.perf_counter()
+            media = media_tokens(m, prefix)
+            tm["vision_ms"] = (time.perf_counter() - tv) * 1e3
+            route = m.observe_prefix(prefix["ids"], prefix["pos3"], prefix["segments"], media, prefix["forced"],
+                                     timing=tm)
+            rows = prefix["rows"]
+        elif chat is not None and client.chat_active:
             reuse = False
             route = m.observe(None, None, timing=tm, text=chat["text"], reply="think" if chat["thinking"] else "direct")
         else:
@@ -221,17 +240,25 @@ class OraProvider:
                               reuse_vision=reuse, **kw)
             if not reuse:
                 client.vision.keep(images)
+        if prefill is not None:                # an authored assistant turn: appended, nothing decoded
+            m.append_assistant(prefill)
+            client.physical += m.turn_rows + len(prefill)
+            client.chat_active = False
+            client.turns += 1
+            client.resident = int(m.preserved_len)
+            return "prefill"
         if ahead and not L.is_action(route):
             raise NotAhead()
-        client.physical += m.turn_rows
+        client.physical += m.turn_rows if rows is None else rows
+        client.turns += 1
         if L.is_action(route):
             emit("route", action=True, token=route)
             used, resident, t_base = m.sampling_state(), int(m.preserved_len), m.t_base
             t_obs = time.perf_counter()
-            res = yield fleet.unit("act")
+            res = yield fleet.unit("act" if own_k is None else "act_own")   # (another top-k: its own, eager slots)
             t_act = time.perf_counter()
             if res is None:
-                r, shared = m.act(timing=tm), 1
+                r, shared = m.act(timing=tm, **({} if own_k is None else {"top_k": own_k})), 1
             else:                              # it ran with other clients' action turns; no session is bound here
                 r, tm["action_ms"], shared = res
                 tm["fsq_ms"] = 0.0
@@ -279,6 +306,7 @@ class OraProvider:
             print(f"{'CHAT' if chat is not None else 'TEXT'}_TURN tokens={len(r.tokens)} cycles={rounds} "
                   f"text_ms={tm.get('text_ms', 0):.1f} turn_ms={(time.perf_counter() - t0) * 1e3:.1f} "
                   f"resident={m.preserved_len}", flush=True)
+        client.resident = int(m.preserved_len)
         if chat is not None:
             client.chat_active = True
             return "chat"

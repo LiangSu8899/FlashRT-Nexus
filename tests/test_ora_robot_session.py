@@ -48,7 +48,7 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         self.model.state = "observed"
         return "text" if self.model.observe.call_count == 1 or kwargs.get("reply") else "action"
 
-    def act(self, *, timing):
+    def act(self, *, timing, top_k=None):
         timing.update(action_ms=0, fsq_ms=0)
         self.model.state = "acted"
         return SimpleNamespace(tokens=[2], actions=[3], repeat_triggered=False)
@@ -105,11 +105,37 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         await self.infer(observation())
         self.assertEqual(self.model.observe.call_count, 3)
 
-    async def test_top_k_only_respects_model_validation(self):
-        self.model.set_action_sampling.side_effect = ValueError("action graph")
-        with self.assertRaisesRegex(ValueError, "action graph"):
-            await self.infer(observation(top_k=0))
-        self.model.set_action_sampling.assert_called_once_with(self.model.t_base0, 0)
+    async def test_another_action_top_k_is_the_turns_own(self):
+        self.model.observe.side_effect = lambda *a, timing, **k: timing.update(vision_ms=0, prefill_ms=0,
+                                                                               route_ms=0) or "action"
+        self.model.k_action = 25
+        await self.infer(observation(top_k=0))
+        self.model.set_action_sampling.assert_called_once_with(self.model.t_base0, None)
+        self.assertEqual(self.model.act.call_args.kwargs["top_k"], 0)
+        await self.infer(observation(top_k=25))                         # the model's own: from its graph
+        self.assertNotIn("top_k", self.model.act.call_args.kwargs)
+
+    async def test_media_chat_and_authored_plan(self):
+        host = Mock()
+        host.get.return_value = host
+        host.prepare_media.return_value = dict(ids=np.arange(4), pos3=np.zeros((4, 3)), segments=[(0, 4, True)],
+                                               forced="reply", patches=[], mean=0.5, std=0.5, rows=4)
+        host.authored_suffix.return_value = [7, 8, 9]
+        self.session.host = host
+        m = self.model
+        m.observe_prefix.side_effect = lambda *a, timing, **k: timing.update(prefill_ms=0, route_ms=0) or "text"
+        m.dec.max_seq, m.max_text, m.preserved_len = 1000, 100, 10
+        upload = SimpleNamespace(text="what is this?", observation=None, attachment=object(), enable_thinking=True,
+                                 text_temperature=None, text_top_k=None)
+        events = [e async for e in self.session.infer_chat(upload)]
+        self.assertTrue(events)
+        self.assertEqual(host.prepare_media.call_args.args[1:], (None, 1000 - 10 - 100 - 4))
+        self.assertEqual(m.observe_prefix.call_args.args[4], "reply")
+        self.assertIsNone(self.session.last_text)                       # no frame to expect again
+        tokens = await self.session.prefill_assistant(SimpleNamespace(reasoning="plan", observation=observation(3)))
+        self.assertEqual(tokens, (7, 8, 9))
+        m.append_assistant.assert_called_once_with([7, 8, 9])
+        self.assertFalse(self.session.chat_active)
 
     async def test_operator_chat_stands_on_the_observation_then_is_text_alone(self):
         chat = lambda text, thinking=True: SimpleNamespace(text=text, observation=observation(5), attachment=None,
@@ -135,7 +161,7 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.model.observe.call_args.args[1])              # no state text
         self.assertEqual({k: self.model.think.call_args.kwargs[k] for k in ("temperature", "top_k", "keep_done")},
                          dict(temperature=0.1, top_k=7, keep_done=True))
-        self.model.set_action_sampling.assert_called_with(0.3, 7)
+        self.model.set_action_sampling.assert_called_with(0.3, None)        # the top-k is the turn's (act)
 
     async def test_matching_prediction_is_reused(self):
         await self.infer(observation())
