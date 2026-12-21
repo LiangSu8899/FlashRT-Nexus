@@ -197,3 +197,36 @@ above.
 | Model time per episode (median) | 11.9 s | 6.1 s | 1.94x |
 | **Task success** | **12 / 15** | **12 / 15** | |
 
+### Jetson AGX Thor
+
+One Thor (MAXN, clocks locked), both stacks on the same board behind the official ABC Crank station and client. The
+official stack is the TensorRT-LLM server with its SM110 patches (cuBLASLt NVFP4, SDPA vision attention); the native
+one is FlashRT's SM 11.0 path (FlashRT `docs/ora_thor_sm110.md`) behind this session. Sustained closed loop with the
+simulator on the same board reaches the runs' 72 C stop in about two minutes, so success is measured on the lockstep
+clock (the `abc-sim` preset's own; the client waits before a request while the board is above 64 C, and the station
+waits with it), and latency on real-time 60-chunk runs of `count_one_into_opaque_box`, seed 0.
+
+| Real time | Official | FlashRT native + this session | Speedup |
+|---|---|---|---|
+| Action request, p50 / p95 / p99 | 420 / 423 / 978 ms | **164 / 174 / 429 ms** | **2.56x / 2.43x / 2.28x** |
+| First request of an episode | 1497 ms | 827 ms | 1.81x |
+| Wall time for the 60 chunks (10 s of actions at 30 Hz) | 28 s | 13 s | 2.15x |
+
+A 5-step chunk plays 166.7 ms and the station asks for the next one ahead of time: neither server keeps the queue
+filled on Thor (59 and 60 of the 60 chunks arrive late), so one board serves one robot.
+
+Lockstep, the six tasks whose simulator assets are on the board, same seeds on both servers, the official context
+capacity of 16384 tokens:
+
+| Task, seeds | Official | FlashRT native + this session |
+|---|---|---|
+| Count one into opaque box, 0-2 | 3 / 3 | 3 / 3 |
+| Count two into opaque box, 0-2 | 3 / 3 | 3 / 3 |
+| Put plastic bottles in bin, 0-2 | 1 / 3 | 2 / 3 |
+| Throw plastic bottles in bin, 0-2 | 3 / 3 | 3 / 3 |
+| Ball tray balancing, 0-2 | 0 / 3 | 0 / 3 |
+| Sort lego blocks, 0 | 0 / 1 | 0 / 1 |
+| **Task success** | **10 / 16** | **11 / 16** |
+
+The failed bottle and lego episodes on both servers end with the context full: the policy keeps every reasoning
+turn's text for the episode, and both runtimes refuse a turn once that and the turn exceed the 16384-token capacity.
