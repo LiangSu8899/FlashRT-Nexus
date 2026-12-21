@@ -31,10 +31,10 @@ from flashrt_nexus.stage_scheduler import Cancelled, DeadlinePolicy
 
 if __package__:
     from .provider import NotAhead, OraClient, OraProvider, model_request
-    from .session import _same_observation
+    from .session import MediaCapabilities, _is_media, _noised, _same_observation
 else:   # run as a file
     from provider import NotAhead, OraClient, OraProvider, model_request
-    from session import _same_observation
+    from session import MediaCapabilities, _is_media, _noised, _same_observation
 
 _DONE = object()
 _LOG = logging.getLogger(__name__)
@@ -102,17 +102,22 @@ class OraFleetSession:
                 self.spec_turn = lease.idle(self._ahead(observation), "observe_ahead")
 
     async def infer_chat(self, chat: StreamingChat):
-        if chat.observation is None or getattr(chat, "attachment", None) is not None:
-            raise ValueError("native backend: operator chat needs a robot observation and takes no attachment")
-        lease, sched = self.lease, self.b.sched
+        b, lease, sched = self.b, self.lease, self.b.sched
+        media = _is_media(chat)
+        if media and b.host is None:
+            raise ValueError("native backend: chat attachments and chat without an observation need the "
+                             "checkpoint's adapter (serve.py gives the backend one)")
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
         emit = lambda ev: loop.call_soon_threadsafe(q.put_nowait, ev)
-        st, self.spec_turn = self.spec_turn, None
-        if st is not None and not sched.finished(st):
-            sched.cancel(st)             # a predicted action turn in flight: undone before the chat's turn
-            self.stats["spec_cancelled"] += 1
-        turn = lease.aside(self._chat(chat, emit), "observe_rest", on_done=lambda t: emit(_DONE))
+        self._cancel_ahead()
+        prefix = None
+        if media:    # the adapter's lowering (video decoding, tokenization) off the worker: the other robots go on
+            c, m = self.client, b.m
+            prefix = await asyncio.to_thread(b.host.get().prepare_media, _noised(chat, self.ctx),
+                                             c.prompt if c.turns == 0 else None,
+                                             m.dec.max_seq - c.resident - m.max_text - 4)
+        turn = lease.aside(self._chat(chat, emit, prefix), "observe_rest", on_done=lambda t: emit(_DONE))
         while True:
             ev = await q.get()
             if ev is _DONE:
@@ -120,11 +125,34 @@ class OraFleetSession:
             yield ev
         if turn.error is not None:
             raise turn.error
-        if not self.closed:
+        if not self.closed and chat.observation is not None:
             lease.rest(again=0.002)      # the frame of the message comes again as an observation, for the action
             if self.b.speculate and not getattr(chat.observation, "proprioception_noise", False):
                 self.spec_obs = chat.observation
                 self.spec_turn = lease.idle(self._ahead(chat.observation), "observe_ahead")
+
+    async def prefill_assistant(self, prefill) -> tuple:
+        """Append an externally authored plan (its observation and a complete assistant turn) without decoding."""
+        b = self.b
+        if b.host is None:
+            raise ValueError("native backend: assistant prefill needs the checkpoint's adapter")
+        suffix = await asyncio.to_thread(lambda: b.host.get().authored_suffix(prefill.reasoning, b.m.max_text))
+        loop = asyncio.get_running_loop()
+        done = asyncio.Event()
+        self._cancel_ahead()
+        turn = self.lease.aside(self._prefill(prefill, suffix), "observe_rest",
+                                on_done=lambda t: loop.call_soon_threadsafe(done.set))
+        await done.wait()
+        if turn.error is not None:
+            raise turn.error
+        return tuple(suffix)
+
+    def _cancel_ahead(self):
+        """A predicted action turn in flight is cancelled (undone before the session's next turn)."""
+        st, self.spec_turn = self.spec_turn, None
+        if st is not None and not self.b.sched.finished(st):
+            self.b.sched.cancel(st)
+            self.stats["spec_cancelled"] += 1
 
     async def reset(self) -> None:
         await asyncio.get_running_loop().run_in_executor(None, self.lease.reset, self.b.seed_of(self.ctx), self._clear)
@@ -227,17 +255,32 @@ class OraFleetSession:
                 self._event(emit, kind, f, predicted=True)
         return True
 
-    def _chat(self, chat: StreamingChat, emit):
-        """An operator's message: a predicted turn that finished is rolled back first, then the provider's chat turn."""
-        self.lease.check()
+    def _drop_spec(self):
+        """On the worker, before a turn that is not the predicted frame's: a finished prediction is rolled back."""
         if self.spec is not None:
             _, cap, host, _ = self.spec
             self.spec = None
             self._rollback(cap, host)
             self.stats["spec_misses"] += 1
+
+    def _chat(self, chat: StreamingChat, emit, prefix=None):
+        """An operator's message: the provider's chat turn (prefix: the adapter's lowering of a chat with media)."""
+        self.lease.check()
+        self._drop_spec()
+        if chat.observation is None:     # no robot observation: the chat's own text options
+            req = dict(images=(), state=None, text_temperature=getattr(chat, "text_temperature", None),
+                       text_top_k=getattr(chat, "text_top_k", None))
+        else:
+            req = self._request(chat.observation)
         return (yield from self.b.provider.turn(
-            self.b.fleet, self.client, emit=lambda kind, **f: self._event(emit, kind, f),
-            chat=dict(text=chat.text, thinking=bool(chat.enable_thinking)), **self._request(chat.observation)))
+            self.b.fleet, self.client, emit=lambda kind, **f: self._event(emit, kind, f), prefix=prefix,
+            chat=dict(text=chat.text, thinking=bool(chat.enable_thinking)), **req))
+
+    def _prefill(self, prefill, suffix):
+        self.lease.check()
+        self._drop_spec()
+        return (yield from self.b.provider.turn(self.b.fleet, self.client, emit=lambda kind, **f: None,
+                                                prefill=suffix, **self._request(prefill.observation)))
 
     def _turn(self, obs: StreamingObservation, emit):
         """One request: the predicted turn if it is this one, else the provider's turn with its events translated."""
@@ -264,22 +307,17 @@ class OraFleetSession:
             return "action"
 
 
-class OraFleetBackend:
+class OraFleetBackend(MediaCapabilities):
     """StreamingBackend over one resident OraRtx for up to `robots` concurrent episodes."""
-
-    supports_chat_attachments = False         # chat stands on a robot observation: no uploads, no video
-    supports_decode_options_override = True   # per-observation text / action temperature and top-k
-    supports_proprioception_options = True    # the state text left out, or with the training noise
-    supports_chat_reasoning_override = True   # a chat reply without reasoning
 
     def __init__(self, model, robots: int = 2, budget_ms: float = 100.0, period_ms: float = 1000 * 5 / 30,
                  phase_hold_ms: float = 60.0, turnaround_ms: float = 12.0, startup_ms: float = 37.0,
-                 speculate: bool = True, batch: bool = True, log_text: bool = True):
+                 speculate: bool = True, batch: bool = True, log_text: bool = True, host=None):
         """budget_ms: an action chunk is due this long after its request arrives here (the reference station needs
         it 340/3 ms after the previous chunk started; the observation takes ~12 ms from there to here).
         turnaround_ms, startup_ms: first values of a robot's clock (flashrt_nexus/robot_clock.py), measured per
         robot from then on."""
-        self.m, self.robots, self.speculate = model, robots, speculate
+        self.m, self.robots, self.speculate, self.host = model, robots, speculate, host
         self.provider = OraProvider(model, robots, batch=batch, log_text=log_text)
         self.fleet = Fleet(self.provider, robots, DeadlinePolicy(budget_ms=budget_ms), period_ms=period_ms,
                            budget_ms=budget_ms, phase_hold_ms=phase_hold_ms, turnaround_ms=turnaround_ms,

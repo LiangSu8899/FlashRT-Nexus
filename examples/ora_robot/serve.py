@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -31,12 +32,14 @@ from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
 
 if __package__:
     from .fleet import OraFleetBackend  # noqa: E402
+    from .media import LazyHost  # noqa: E402
     from .provider import ora_model  # noqa: E402
     from .session import OraFlashRtBackend  # noqa: E402
 else:   # run as a file
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # flashrt_nexus
     from fleet import OraFleetBackend  # noqa: E402
+    from media import LazyHost  # noqa: E402
     from provider import ora_model  # noqa: E402
     from session import OraFlashRtBackend  # noqa: E402
 
@@ -141,9 +144,11 @@ def main():
     norm_stats = NormStatsRegistry.from_json(str(a.policy / "norm_stats.json")).get(a.embodiment_id)
     cfg = json.loads((a.policy / "ora_config.json").read_text())
     fleet = a.fleet or a.robots > 1
+    # the checkpoint's own adapter for chats with media and authored plans, built when the first one comes
+    host = LazyHost(a.policy, keys, a.embodiment_id)
     backend = (OraFleetBackend(model, robots=a.robots, budget_ms=a.budget_ms, phase_hold_ms=a.phase_hold_ms,
-                               speculate=not a.no_speculate, batch=not a.no_batch) if fleet
-               else OraFlashRtBackend(model, speculate=not a.no_speculate))
+                               speculate=not a.no_speculate, batch=not a.no_batch, host=host) if fleet
+               else OraFlashRtBackend(model, speculate=not a.no_speculate, host=host))
 
     def image_tokens(shape):
         h, w = smart_resize(shape[0], shape[1], model.L.patch * model.L.merge)
@@ -179,6 +184,14 @@ def main():
             await warm(tuple(shapes))
         print(f"ORA_NATIVE_READY load+warm {time.perf_counter() - t0:.1f} s, "
               f"allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB", flush=True)
+
+        def adapter():   # the checkpoint's adapter (media chats, authored plans): a few seconds, off every turn's path
+            try:
+                host.get()
+            except Exception as e:
+                print(f"ORA_NATIVE_ADAPTER unavailable ({type(e).__name__}: {e}): chats with media and authored "
+                      f"plans will fail with this error", flush=True)
+        threading.Thread(target=adapter, name="ora-adapter", daemon=True).start()
         await server.run()
 
     asyncio.run(serve())

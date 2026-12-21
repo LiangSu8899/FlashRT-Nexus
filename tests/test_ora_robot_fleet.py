@@ -54,14 +54,15 @@ def load():
             "ora.inference.streaming.backend": stub}
     with patch.dict(sys.modules, mods):
         out = []
-        for name in ("targets", "provider", "session", "fleet"):
+        for name in ("targets", "media", "provider", "session", "fleet"):
             spec = importlib.util.spec_from_file_location(name, ROOT / "examples" / "ora_robot" / f"{name}.py")
             mod = importlib.util.module_from_spec(spec)
             sys.modules[name] = mod
             spec.loader.exec_module(mod)
             out.append(mod)
-        del sys.modules["session"], sys.modules["provider"], sys.modules["fleet"], sys.modules["targets"]
-    return out[3], out[1]
+        for name in ("session", "provider", "fleet", "targets", "media"):
+            del sys.modules[name]
+    return out[4], out[2]
 
 
 fleet, provider = load()
@@ -75,6 +76,28 @@ def obs(v, **kw):
 
 def chat(v, text="what do you see?", thinking=True):
     return SimpleNamespace(text=text, observation=obs(v), attachment=None, enable_thinking=thinking)
+
+
+class FakeHost:
+    """The checkpoint's adapter as the backend uses it (media.OraHost): a prepared turn, an authored suffix."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get(self):
+        return self
+
+    def prepare_media(self, c, prompt, budget):
+        self.calls.append(("media", c.text, prompt, budget))
+        return dict(ids=np.arange(6), pos3=np.zeros((6, 3), np.int64), segments=[(0, 2, False), (2, 6, True)],
+                    forced="reply", patches=[], mean=0.5, std=0.5, rows=6)
+
+    def authored_suffix(self, reasoning, max_text):
+        self.calls.append(("suffix", reasoning, max_text))
+        return [101, 102, 103]
+
+    def estimate_chat_video(self, query, budget):
+        return dict(tokens=budget)
 
 
 class Slot(dict):
@@ -91,6 +114,7 @@ class FakeModel:
         self.L = SimpleNamespace(is_action=lambda r: r == "action", done="done", horizon=5,
                                  tok=SimpleNamespace(decode=lambda ids, skip_special_tokens: "x" * len(ids)))
         self.t_base = self.t_base0 = 0.05
+        self.k_action, self.max_text, self.dec = 25, 100, SimpleNamespace(max_seq=1000)
         self.turn_rows, self.gate = 1, None
         self.sampling = []                                             # set_action_sampling calls
         self.fail_act = self.fail_restore = self.hook = None
@@ -143,13 +167,23 @@ class FakeModel:
         self.log.append((s["name"], "observe", int(images[0][0])) + (() if state is not None else ("no state",)))
         return self.route(s)
 
-    def act(self, timing):
+    def observe_prefix(self, ids, pos3, segments, media, forced, timing=None):
+        s = self.active
+        timing.update(prefill_ms=0, route_ms=0)
+        s["observed"] += 1
+        self.log.append((s["name"], "prefix", len(ids), tuple(segments), forced))
+        return "text"
+
+    def append_assistant(self, tokens):
+        self.log.append((self.active["name"], "authored", tuple(tokens)))
+
+    def act(self, timing, top_k=None):
         if self.fail_act is not None:
             raise self.fail_act
         s = self.active
         timing.update(action_ms=0, fsq_ms=0)
         s["acted"] += 1
-        self.log.append((s["name"], "act"))
+        self.log.append((s["name"], "act") + (() if top_k is None else (top_k,)))
         return SimpleNamespace(tokens=[s["acted"]], actions=[s["name"]], repeat_triggered=False)
 
     def batch_ok(self, n):
@@ -290,20 +324,64 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
     async def collect_chat(session, c):
         return [x async for x in session.infer_chat(c)]
 
-    async def test_chat_without_an_observation_is_refused(self):
-        (a,) = await self.start(lambda s: "action", robots=1)
-        with self.assertRaisesRegex(ValueError, "needs a robot observation"):
-            [x async for x in a.infer_chat(SimpleNamespace(text="hi", observation=None, attachment=None))]
-
     async def test_decode_options_are_the_observations_then_the_common_ones_then_the_servers(self):
         (a,) = await self.start(lambda s: "text" if s["observed"] in (1, 3) else "action", robots=1, speculate=False)
         await self.infer(a, obs(1))                                             # nothing given: the server's
         await self.infer(a, obs(2, temperature=0.3, top_k=7))                   # the common fields
         await self.infer(a, obs(3, temperature=0.3, top_k=7, text_temperature=0.1, text_top_k=10))
         await self.infer(a, obs(4, temperature=0.3, action_temperature=0.6))
-        self.assertEqual(self.m.sampling, [(0.05, None), (0.3, 7), (0.3, 7), (0.6, None)])
+        await self.infer(a, obs(5, action_top_k=25))                            # the model's own top-k
+        self.assertEqual(self.m.sampling, [(0.05, None), (0.3, None), (0.3, None), (0.6, None), (0.05, None)])
         self.assertEqual([x[2] for x in self.m.log if x[1] == "text options"],
                          [dict(temperature=0.1, top_k=10, keep_done=True)])
+        # another action top-k is the turn's own: its slots run for it alone, the model's stays what it is
+        self.assertEqual([x for x in self.m.log if x[1] == "act"], [("a", "act", 7), ("a", "act"), ("a", "act")])
+
+    async def test_a_turn_with_its_own_action_top_k_is_not_shared(self):
+        a, b = await self.start(lambda s: "action", speculate=False)
+        ea, eb = await asyncio.gather(self.infer(a, obs(1, action_top_k=5)), self.infer(b, obs(2)))
+        self.assertEqual((ea[1].kw["actions"], eb[1].kw["actions"]), (["a"], ["b"]))
+        self.assertIn(("a", "act", 5), self.m.log)
+        self.assertFalse([x for x in self.m.log if x[0] == "batch"])
+
+    async def test_chat_with_media_is_the_adapters_turn(self):
+        host = FakeHost()
+        (a,) = await self.start(lambda s: "action", robots=1, host=host)
+        self.assertTrue(self.b.supports_chat_attachments and self.b.supports_assistant_prefill)
+        upload = SimpleNamespace(text="what is in this picture?", observation=None, attachment=object(),
+                                 enable_thinking=True, text_temperature=0.2, text_top_k=4)
+        e = [x async for x in a.infer_chat(upload)]
+        self.assertEqual(self.kinds(e), ["BackendRouteEvent"] + ["BackendTextDeltaEvent"] * 3)
+        # the first turn of the episode: with the task prompt, within the context that is left
+        self.assertEqual(host.calls, [("media", "what is in this picture?", "task", 1000 - 0 - 100 - 4)])
+        self.assertIn(("a", "prefix", 6, ((0, 2, False), (2, 6, True)), "reply"), self.m.log)
+        self.assertIn(("a", "text options", dict(temperature=0.2, top_k=4, keep_done=False)), self.m.log)
+        with_frame = SimpleNamespace(text="and here?", observation=obs(3), attachment=object(), enable_thinking=True)
+        [x async for x in a.infer_chat(with_frame)]
+        self.assertEqual(host.calls[-1][2], None)                              # no prompt after the first turn
+        await self.idle()                                                      # its frame is expected again
+        e = await self.infer(a, obs(3))
+        self.assertEqual(e[1].kw["timing"]["speculative"], 1.0)
+
+    async def test_media_needs_the_adapter(self):
+        (a,) = await self.start(lambda s: "action", robots=1)
+        self.assertFalse(self.b.supports_chat_attachments or self.b.supports_assistant_prefill)
+        with self.assertRaisesRegex(ValueError, "adapter"):
+            [x async for x in a.infer_chat(SimpleNamespace(text="hi", observation=None, attachment=None))]
+        with self.assertRaisesRegex(ValueError, "adapter"):
+            await a.prefill_assistant(SimpleNamespace(reasoning="plan", observation=obs(1)))
+
+    async def test_authored_plan_is_appended_after_its_observation(self):
+        host = FakeHost()
+        (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1, host=host)
+        await self.infer(a, obs(1))
+        await self.idle()                                                      # a predicted turn is pending
+        tokens = await a.prefill_assistant(SimpleNamespace(reasoning="pick the mug", observation=obs(2)))
+        self.assertEqual(tokens, (101, 102, 103))
+        self.assertEqual(host.calls, [("suffix", "pick the mug", 100)])
+        self.assertEqual(self.m.log[-3:], [("a", "restore"), ("a", "observe", 2), ("a", "authored", (101, 102, 103))])
+        e = await self.infer(a, obs(3))                                        # the episode goes on
+        self.assertEqual(e[1].kw["actions"], ["a"])
 
     async def test_proprioception_off_leaves_the_state_out(self):
         (a,) = await self.start(lambda s: "action", robots=1)

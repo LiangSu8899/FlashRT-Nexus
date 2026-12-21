@@ -13,8 +13,13 @@ TensorRT-LLM and SGLang servers): the steps a server's hello does not declare ar
   chat again       a second message: text alone on the server's side
   chat direct      a reply without reasoning (chat_reasoning_override)
   after chat       the message's frame as an observation: an action chunk
+  action top-k     an action turn at a top-k of its own
+  authored plan    an assistant turn written by the client, appended after an observation (assistant_prefill)
+  chat no frame    a message without an observation (chat_attachments)
+  chat image       ... with an uploaded image; then one with an image and an observation
+  chat video       ... with an uploaded video (an animated GIF made here), sampled at 2 frames a second
 
-usage: protocol_probe.py --url ws://127.0.0.1:18371 [--prompt TEXT] [--seed 0] [--text-temperature 0.1]
+usage: protocol_probe.py --url ws://127.0.0.1:18371 [--prompt TEXT] [--seed 0] [--text-temperature 0.1] [--no-video]
 Exit status 1 when a step did not get what the protocol promises."""
 import argparse
 import asyncio
@@ -28,7 +33,32 @@ import numpy as np
 import websockets
 
 FLAGS = ("decode_options_override", "proprioception_options", "chat_reasoning_override", "chat_attachments",
-         "assistant_prefill", "action_turn_override")
+         "chat_attachments_with_observation", "chat_video_sampling", "assistant_prefill", "action_turn_override")
+
+
+def picture(seed, width=448, height=320) -> bytes:
+    """A PNG of coloured blocks."""
+    from PIL import Image
+    rng = np.random.default_rng(seed)
+    a = np.kron(rng.integers(0, 256, (height // 32, width // 32, 3), dtype=np.uint8), np.ones((32, 32, 1), np.uint8))
+    buf = io.BytesIO()
+    Image.fromarray(a).save(buf, "PNG")
+    return buf.getvalue()
+
+
+def clip(seed, frames=16, width=224, height=160) -> bytes:
+    """A two-second animated GIF: a block moving over a background."""
+    from PIL import Image
+    rng = np.random.default_rng(seed)
+    back = np.kron(rng.integers(0, 256, (height // 32, width // 32, 3), dtype=np.uint8), np.ones((32, 32, 1), np.uint8))
+    out = []
+    for k in range(frames):
+        a = back.copy()
+        a[40:88, 8 + 10 * k:56 + 10 * k] = (255, 40, 40)
+        out.append(Image.fromarray(a))
+    buf = io.BytesIO()
+    out[0].save(buf, "GIF", save_all=True, append_images=out[1:], duration=125, loop=0)
+    return buf.getvalue()
 
 
 def frames(hello, seed):
@@ -70,7 +100,8 @@ class Probe:
                     **options)
 
     async def answer(self):
-        """The events of one turn -> (kind, text, milliseconds): kind "action" | "text" | "done" | "error: ..."."""
+        """The events of one turn -> (kind, text, milliseconds): kind "action" | "text" | "prefill" | "done" |
+        "error: ..."."""
         t0, text, route = time.perf_counter(), "", None
         while True:
             try:
@@ -88,6 +119,8 @@ class Probe:
                 return "text", text, ms
             elif t == "action_chunk":
                 return "action", text, ms
+            elif t == "prefill_applied":
+                return "prefill", f"{len(m['token_ids'])} tokens", ms
             elif t == "episode_closed":
                 self.closed = True
                 return "done", text, ms
@@ -120,8 +153,9 @@ class Probe:
         return self.report(step, ("action",), got)
 
     async def chat(self, step, text, images, k, options={}, **message):
-        await self.send("user_chat", text=text, **message,       # the message carries a whole observation message
-                        observation=self.message("observation", **self.observation(images, k, **options)))
+        if images is not None:                                   # the message carries a whole observation message
+            message["observation"] = self.message("observation", **self.observation(images, k, **options))
+        await self.send("user_chat", text=text, **message)
         return self.report(step, ("text",), await self.answer())
 
 
@@ -132,6 +166,7 @@ async def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--text-temperature", type=float, default=0.1)
     ap.add_argument("--text-top-k", type=int, default=10)
+    ap.add_argument("--no-video", action="store_true", help="skip the video step (a server without FFmpeg)")
     a = ap.parse_args()
     async with websockets.connect(a.url, max_size=None, open_timeout=120, ping_timeout=180) as ws:
         hello = msgpack.unpackb(await ws.recv(), raw=False)
@@ -158,6 +193,27 @@ async def main():
                          options=dict(text_temperature=a.text_temperature, text_top_k=a.text_top_k))
         await p.to_action("after chat", f2, 5)
         await p.to_action("next frame", f0, 6)
+        if hello.get("decode_options_override"):
+            await p.to_action("action top-k", f0, 7, action_top_k=5)
+        if hello.get("assistant_prefill") and not p.closed:
+            await p.send("assistant_prefill", request_id=uuid.uuid4().hex, author="probe",
+                         reasoning="I will look at the table first, then pick the nearest object.",
+                         observation=p.message("observation", **p.observation(f1, 8)))
+            p.report("authored plan", ("prefill",), await p.answer())
+            await p.to_action("after the plan", f1, 8)
+        if hello.get("chat_attachments") and not p.closed:
+            await p.chat("chat no frame", "In one sentence: what is your task?", None, 0)
+            await p.chat("chat image", "What colours are in this picture?", None, 0,
+                         attachment=dict(kind="image", name="probe.png", data=picture(a.seed)))
+            if hello.get("chat_attachments_with_observation"):
+                await p.chat("image + frame", "Is this picture like what you see?", f0, 9,
+                             attachment=dict(kind="image", name="probe.png", data=picture(a.seed + 1)))
+            if not a.no_video:
+                video = dict(kind="video", name="probe.gif", data=clip(a.seed))
+                if hello.get("chat_video_sampling"):
+                    video["max_fps"] = 2.0
+                await p.chat("chat video", "What moves in this video?", None, 0, attachment=video)
+            await p.to_action("after media", f0, 10)
         if not p.closed:
             await p.send("close_episode")
     print("PROBE", "FAILED: " + ", ".join(p.failed) if p.failed else "OK", flush=True)
