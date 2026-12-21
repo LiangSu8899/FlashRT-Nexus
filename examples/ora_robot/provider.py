@@ -6,8 +6,12 @@ Stages
                  the episode's prompt or a frame sent again; observe_ahead: of a predicted request, tower output reused)
   act            the action tokens; shared by 2..4 sessions in one call (`OraRtx.act_batch`), exact
   tail           after a shared act: the turn's last rows and the adaptive sampling state
-  round          one verify round of a reasoning turn
-  think_end      the end of a reasoning turn
+  round          one verify round of a text turn (reasoning, or an operator-chat reply)
+  think_end      the end of a text turn
+
+A request's decode options are the official backend's: its own text_* / action_* fields, else its temperature /
+top_k, else the server's (`decode_options`). Text at a temperature is sampled by the program (FlashRT
+`OraRtx.think_begin(temperature, top_k)`: with the drafter, speculative sampling in the verify round).
 """
 from __future__ import annotations
 
@@ -53,6 +57,61 @@ class VisionCandidate:
         self.frames = None
 
 
+def decode_options(obs) -> dict:
+    """An observation's decode options as the official backend resolves them (trt_backend.py): the field of its
+    kind, else the common one; None is left for the server's own setting."""
+    pick = lambda own, common: own if own is not None else common
+    g = lambda name: getattr(obs, name, None)
+    return dict(text_temperature=pick(g("text_temperature"), g("temperature")),
+                text_top_k=pick(g("text_top_k"), g("top_k")),
+                action_temperature=pick(g("action_temperature"), g("temperature")),
+                action_top_k=pick(g("action_top_k"), g("top_k")))
+
+
+def model_request(obs, context=None) -> dict:
+    """What the model is given for an observation: frames, the state (None with proprioception off; with the
+    training noise when the observation asks for it, the official function) and the decode options."""
+    if getattr(obs, "proprioception_noise", False) and getattr(obs, "proprioception_enabled", True):
+        from ora.inference.streaming.proprioception import apply_training_state_noise
+        obs = apply_training_state_noise(obs, context)
+    state = obs.state if getattr(obs, "proprioception_enabled", True) else None
+    return dict(images=obs.images, state=state, **decode_options(obs))
+
+
+def same_request(a: dict, b: dict) -> bool:
+    """Two requests give the model the same inputs (frames, state, decode options), byte for byte."""
+    same = lambda x, y: (x is None and y is None) or (x is not None and y is not None and x.shape == y.shape
+                                                      and np.array_equal(x, y))
+    return (len(a["images"]) == len(b["images"]) and all(same(x, y) for x, y in zip(a["images"], b["images"]))
+            and same(a["state"], b["state"])
+            and all(a[k] == b[k] for k in ("text_temperature", "text_top_k", "action_temperature", "action_top_k")))
+
+
+class TextDisplay:
+    """A text turn's tokens as the display fragments the official backend emits: the reasoning and stop tokens
+    are not shown (nor what follows the stop), a fragment ends at a complete character."""
+
+    def __init__(self, L):
+        self.L, self.ids, self.sent, self.shown, self.stopped = L, [], 0, "", False
+        self.hidden = {getattr(L, k, None) for k in ("think", "done")}
+
+    def feed(self, new):
+        """-> (token ids, text) of the next fragment, or None when these tokens show nothing yet."""
+        for t in new:
+            if self.stopped or t in self.hidden:
+                continue
+            if t == getattr(self.L, "im_end", None):
+                self.stopped = True
+                continue
+            self.ids.append(t)
+        txt = self.L.tok.decode(self.ids, skip_special_tokens=False).rstrip("\ufffd")
+        if txt == self.shown or not txt.startswith(self.shown):
+            return None
+        out = (tuple(self.ids[self.sent:]), txt[len(self.shown):])
+        self.shown, self.sent = txt, len(self.ids)
+        return out
+
+
 class NotAhead(Exception):
     """A predicted request turned out not to be worth computing ahead (it reasons instead of acting)."""
 
@@ -67,6 +126,14 @@ class OraClient:
     def clear(self):
         self.vision = VisionCandidate()      # the frames of the last encoded observation (tower output reuse)
         self.physical = 0                    # rows computed so far in this episode
+        self.chat_active = False             # an operator chat is under way: its next message is text alone
+
+    def host(self) -> tuple:
+        """The host values a rolled-back turn must give back (with the model's capsule)."""
+        return self.physical, self.chat_active
+
+    def set_host(self, host: tuple):
+        self.physical, self.chat_active = host
 
 
 class OraProvider:
@@ -124,7 +191,7 @@ class OraProvider:
         return float(t), (max(used[1] - 1, 0) if triggered else min(used[1] + 1, horizon - 1))
 
     def turn(self, fleet, client: OraClient, images, state, emit, text_temperature=None, action_temperature=None,
-             action_top_k=None, ahead: bool = False):
+             action_top_k=None, ahead: bool = False, text_top_k=None, chat: dict | None = None):
         """One request as stages (the scheduler binds the model to the client's session before each). emit(kind,
         **fields) is what the client should hear:
           route     action: bool, token
@@ -133,18 +200,27 @@ class OraProvider:
           debug     (sampling and context figures)  after the action: reading them waits for the device
           answered                                  the request is complete; the turn still has idle work (tail)
           done      token                           the task is done
-        Returns "action", "text" or "done". ahead: a predicted request; NotAhead is raised when it does not act."""
+        Returns "action", "text", "chat" or "done". ahead: a predicted request; NotAhead is raised when it does not
+        act. state None: the turn has no state text. chat: {"text", "thinking"}, an operator's message: the reply
+        is text (the route is forced, task-done is not a token of it), reasoning first unless thinking is False; the
+        first message of a chat stands on the observation, the next ones are text alone until an action turn."""
         m, L = self.m, self.m.L
         t0 = time.perf_counter()
-        if text_temperature not in (None, 0, 0.0):
-            raise ValueError("native backend: text sampling at T > 0 is not implemented")
-        if action_temperature is not None or action_top_k is not None:
-            m.set_action_sampling(m.t_base if action_temperature is None else action_temperature, action_top_k)
-        reuse = client.vision.matches(images)
+        m.set_action_sampling(m.t_base0 if action_temperature is None else action_temperature, action_top_k)
+        text_opts = {}
+        if text_temperature is not None or text_top_k is not None or chat is not None:
+            text_opts = dict(temperature=text_temperature, top_k=text_top_k, keep_done=chat is None)
         tm = {}
-        route = m.observe(images, state, prompt=client.prompt if m.opening else None, timing=tm, reuse_vision=reuse)
-        if not reuse:
-            client.vision.keep(images)
+        if chat is not None and client.chat_active:
+            reuse = False
+            route = m.observe(None, None, timing=tm, text=chat["text"], reply="think" if chat["thinking"] else "direct")
+        else:
+            reuse = client.vision.matches(images)
+            kw = {} if chat is None else dict(text=chat["text"], reply="think" if chat["thinking"] else "direct")
+            route = m.observe(images, state, prompt=client.prompt if m.opening else None, timing=tm,
+                              reuse_vision=reuse, **kw)
+            if not reuse:
+                client.vision.keep(images)
         if ahead and not L.is_action(route):
             raise NotAhead()
         client.physical += m.turn_rows
@@ -176,6 +252,7 @@ class OraProvider:
             emit("debug", total_ms=total, resident=resident, physical=int(client.physical), tokens=len(r.tokens),
                  reused=reuse, guard=used[1] + 1, next_guard=nxt[1] + 1, repeat=r.repeat_triggered, t_base=t_base,
                  temperature=used[0], next_temperature=nxt[0])
+            client.chat_active = False         # an action turn ends an operator chat
             if res is not None:                # the tail rows: idle work of this turn, before the session's next one
                 emit("answered")
                 yield fleet.unit("tail", IDLE)
@@ -187,23 +264,24 @@ class OraProvider:
             m.finish_done()
             return "done"
         emit("route", action=False, token=route)
-        m.think_begin()                       # with observe(): the turn's rows are still in the model's buffers
-        text_ids, shown, rounds = [], "", 0
+        m.think_begin(**text_opts)            # with observe(): the turn's rows are still in the model's buffers
+        show, rounds = TextDisplay(L), 0
         while not m.think_done():
             yield fleet.unit("round", TEXT)
-            new = m.think_round()
+            piece = show.feed(m.think_round())
             rounds += 1
-            text_ids.extend(t for t in new if t != L.done)
-            txt = L.tok.decode(text_ids, skip_special_tokens=False)
-            if txt[len(shown):]:
-                emit("text", tokens=tuple(new), text=txt[len(shown):])
-                shown = txt
+            if piece is not None:
+                emit("text", tokens=piece[0], text=piece[1])
         yield fleet.unit("think_end", TEXT)
         r = m.think_end(timing=tm)
         client.physical += len(r.tokens)
         if self.log_text:
-            print(f"TEXT_TURN tokens={len(r.tokens)} cycles={rounds} text_ms={tm.get('text_ms', 0):.1f} "
-                  f"turn_ms={(time.perf_counter() - t0) * 1e3:.1f} resident={m.preserved_len}", flush=True)
+            print(f"{'CHAT' if chat is not None else 'TEXT'}_TURN tokens={len(r.tokens)} cycles={rounds} "
+                  f"text_ms={tm.get('text_ms', 0):.1f} turn_ms={(time.perf_counter() - t0) * 1e3:.1f} "
+                  f"resident={m.preserved_len}", flush=True)
+        if chat is not None:
+            client.chat_active = True
+            return "chat"
         if r.route == "done":
             emit("done", token=L.done)
             return "done"

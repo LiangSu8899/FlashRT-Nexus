@@ -8,11 +8,16 @@ TRT backend. Session state that is not the model's own:
 * vision candidate: the frames of the last encoded observation (host copy). The harness re-sends the same frame
   after a reasoning turn; byte-equal frames reuse the tower output (exact: same input, same buffers);
 * adaptive action temperature, repeat guard and preserved lengths live in the model (device scalars);
-* speculative turn: after a reasoning turn the harness re-sends the same frame. Right after text_done the worker
-  takes a capsule of the episode state and computes that turn ahead (observe with the reused tower output, route,
-  action). When the observation arrives and its frames, state and decode options are byte-equal to the predicted
+* speculative turn: after a reasoning turn (or a chat reply) the harness re-sends the same frame. Right after
+  text_done the worker takes a capsule of the episode state and computes that turn ahead (observe with the reused
+  tower output, route, action). When the observation arrives and its frames, state and decode options are byte-equal to the predicted
   one, the computed turn is the turn (same inputs, same state, same sampling distribution); otherwise the capsule is
   restored and the turn runs normally.
+
+Operator chat (``infer_chat``): the operator's text is a turn of the same sequence whose reply is forced through the
+text route, with or without reasoning; the first message of a chat stands on the observation it comes with, the
+following ones are text alone until the next action turn (the official backend's rule). Decode options are resolved
+as the official backend does (provider.decode_options); with proprioception off the turn has no state text.
 
 Turns run on one worker thread (the model and its graphs belong to it); events cross to the event loop through
 call_soon_threadsafe.
@@ -31,20 +36,19 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
                                              StreamingChat, StreamingObservation)
 
 if __package__:
-    from .provider import VisionCandidate
+    from .provider import TextDisplay, VisionCandidate, model_request, same_request
 else:   # run as a file
-    from provider import VisionCandidate
+    from provider import TextDisplay, VisionCandidate, model_request, same_request
 
 _LOG = logging.getLogger(__name__)
 _DONE = object()
 
 
 def _same_observation(a: StreamingObservation, b: StreamingObservation) -> bool:
-    return (len(a.images) == len(b.images)
-            and all(x.shape == y.shape and np.array_equal(x, y) for x, y in zip(a.images, b.images))
-            and a.state.shape == b.state.shape and np.array_equal(a.state, b.state)
-            and (a.action_temperature, a.action_top_k, a.text_temperature) ==
-                (b.action_temperature, b.action_top_k, b.text_temperature))
+    """The two observations give the model the same inputs. With the training state noise they never do (the noise
+    follows the observation's sequence number)."""
+    noisy = lambda o: getattr(o, "proprioception_noise", False)
+    return not noisy(a) and not noisy(b) and same_request(model_request(a), model_request(b))
 
 
 class OraFlashRtSession:
@@ -58,28 +62,39 @@ class OraFlashRtSession:
         self.spec_fut = None
         self.counts = dict(spec_hits=0, spec_misses=0, spec_text=0)
         self.last_text = None
+        self.chat_active = False  # an operator chat is under way: its next message is text alone
         self.m.reset()
 
     # ------------------------------------------------------------------------------------------ official protocol
-    async def infer(self, observation: StreamingObservation):
+    async def _events(self, work, *args):
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
         emit = lambda ev: loop.call_soon_threadsafe(q.put_nowait, ev)
-        fut = loop.run_in_executor(self.ex, self._turn, observation, emit)
+        fut = loop.run_in_executor(self.ex, work, *args, emit)
         while True:
             ev = await q.get()
             if ev is _DONE:
                 break
             yield ev
         await fut   # re-raise worker failures
+
+    async def infer(self, observation: StreamingObservation):
+        async for ev in self._events(self._turn, observation, None):
+            yield ev
+        self._predict_next()
+
+    async def infer_chat(self, chat: StreamingChat):
+        if chat.observation is None or getattr(chat, "attachment", None) is not None:
+            raise ValueError("native backend: operator chat needs a robot observation and takes no attachment")
+        async for ev in self._events(self._turn, chat.observation, chat):
+            yield ev
+        self._predict_next()
+
+    def _predict_next(self):
         if self.speculate and self.last_text is not None and not self.closed:
             # the generator ends now (text_done goes out); the worker computes the re-sent frame's turn meanwhile
             self.spec_fut = self.ex.submit(self._speculate, self.last_text)
             self.last_text = None
-
-    async def infer_chat(self, chat: StreamingChat):
-        raise NotImplementedError("operator chat is not served by the native backend")
-        yield  # pragma: no cover
 
     async def reset(self) -> None:
         await asyncio.get_running_loop().run_in_executor(self.ex, self._reset)
@@ -93,17 +108,25 @@ class OraFlashRtSession:
         self.spec = None
         self.spec_fut = None
         self.last_text = None
+        self.chat_active = False
         self.m.reset()
         self.vision.clear()
         self.physical = 0
 
-    def _turn(self, obs: StreamingObservation, emit):
+    def _turn(self, obs: StreamingObservation, chat, emit):
         try:
             if self.spec_fut is not None:
                 # The prediction ran earlier on this worker. Never continue after a failed rollback.
                 self.spec_fut.result(timeout=0)
                 self.spec_fut = None
-            if not self._take_speculation(obs, emit):
+            if chat is not None:
+                self.last_text = None
+                if self.spec is not None:             # a predicted action turn: an operator's message is not it
+                    cap, self.spec = self.spec[1], None
+                    self.m.restore(cap)
+                    self.counts["spec_misses"] += 1
+                self._turn_body(obs, emit, chat)
+            elif not self._take_speculation(obs, emit):
                 self._turn_body(obs, emit)
         finally:
             emit(_DONE)
@@ -114,9 +137,15 @@ class OraFlashRtSession:
         t0 = time.perf_counter()
         cap = m.capsule()
         try:
+            req = model_request(obs, self.ctx)
+            m.set_action_sampling(m.t_base0 if req["action_temperature"] is None else req["action_temperature"],
+                                  req["action_top_k"])
             used = m.sampling_state()
             tm = {}
-            route = m.observe(obs.images, obs.state, timing=tm, reuse_vision=True)
+            reuse = self.vision.matches(req["images"])     # (a chat message of text alone encoded no frames)
+            route = m.observe(req["images"], req["state"], timing=tm, reuse_vision=reuse)
+            if not reuse:
+                self.vision.keep(req["images"])
             if m.L.is_action(route):
                 r = m.act(timing=tm)
                 self.spec = (obs, cap, route, r, tm, used, m.sampling_state(),
@@ -137,6 +166,7 @@ class OraFlashRtSession:
             self.counts["spec_misses"] += 1
             return False
         self.counts["spec_hits"] += 1
+        self.chat_active = False
         self.physical += rows + 7
         emit(BackendRouteEvent(Route.ACTION, route))
         timing = dict(prepare_ms=0.0, vision_ms=tm["vision_ms"], prefill_ms=tm["prefill_ms"], route_ms=tm["route_ms"],
@@ -158,20 +188,27 @@ class OraFlashRtSession:
             "anti_stall.adaptive_temperature_enabled": True, "anti_stall.base_action_temperature": m.t_base,
             "anti_stall.action_temperature": used[0], "anti_stall.next_action_temperature": nxt[0]}))
 
-    def _turn_body(self, obs: StreamingObservation, emit):
+    def _turn_body(self, obs: StreamingObservation, emit, chat: StreamingChat | None = None):
         m, L = self.m, self.m.L
         t0 = time.perf_counter()
-        if obs.text_temperature not in (None, 0, 0.0):
-            raise ValueError("native backend: text sampling at T > 0 is not implemented")
-        if obs.action_temperature is not None or obs.action_top_k is not None:
-            temperature = m.t_base if obs.action_temperature is None else obs.action_temperature
-            m.set_action_sampling(temperature, obs.action_top_k)
-        reuse = self.vision.matches(obs.images)
-        prompt = self.ctx.prompt if m.opening else None
+        req = model_request(obs, self.ctx)
+        m.set_action_sampling(m.t_base0 if req["action_temperature"] is None else req["action_temperature"],
+                              req["action_top_k"])
+        text_opts = {}
+        if req["text_temperature"] is not None or req["text_top_k"] is not None or chat is not None:
+            text_opts = dict(temperature=req["text_temperature"], top_k=req["text_top_k"], keep_done=chat is None)
         tm = {}
-        route = m.observe(obs.images, obs.state, prompt=prompt, timing=tm, reuse_vision=reuse)
-        if not reuse:
-            self.vision.keep(obs.images)
+        if chat is not None and self.chat_active:     # a chat under way: the message is text alone
+            reuse = False
+            route = m.observe(None, None, timing=tm, text=chat.text,
+                              reply="think" if chat.enable_thinking else "direct")
+        else:
+            reuse = self.vision.matches(req["images"])
+            kw = {} if chat is None else dict(text=chat.text, reply="think" if chat.enable_thinking else "direct")
+            route = m.observe(req["images"], req["state"], prompt=self.ctx.prompt if m.opening else None, timing=tm,
+                              reuse_vision=reuse, **kw)
+            if not reuse:
+                self.vision.keep(req["images"])
         self.physical += m.turn_rows
         prepare_ms = (time.perf_counter() - t0) * 1e3 - tm["vision_ms"] - tm["prefill_ms"] - tm["route_ms"]
         if L.is_action(route):
@@ -179,6 +216,7 @@ class OraFlashRtSession:
             used_temp, used_slot = m.sampling_state()
             r = m.act(timing=tm)
             self.physical += 7
+            self.chat_active = False                  # an action turn ends an operator chat
             total = (time.perf_counter() - t0) * 1e3
             timing = dict(prepare_ms=max(prepare_ms, 0.0), vision_ms=tm["vision_ms"], prefill_ms=tm["prefill_ms"],
                           route_ms=tm["route_ms"], action_ms=tm["action_ms"], decode_ms=tm["fsq_ms"],
@@ -193,34 +231,35 @@ class OraFlashRtSession:
             m.finish_done()
             return
         emit(BackendRouteEvent(Route.TEXT, route))
-        text_ids: list = []
-        shown = [""]
+        show = TextDisplay(L)
 
         def on_tokens(new):
-            text_ids.extend(t for t in new if t != L.done)
-            txt = L.tok.decode(text_ids, skip_special_tokens=False)
-            delta = txt[len(shown[0]):]
-            if delta:
-                emit(BackendTextDeltaEvent(token_ids=tuple(new), text=delta))
-                shown[0] = txt
+            piece = show.feed(new)
+            if piece is not None:
+                emit(BackendTextDeltaEvent(token_ids=piece[0], text=piece[1]))
 
-        r = m.think_spec(on_tokens=on_tokens, timing=tm) if m.drafter is not None else m.think(on_tokens=on_tokens,
-                                                                                                timing=tm)
+        think = m.think_spec if m.drafter is not None else m.think
+        r = think(on_tokens=on_tokens, timing=tm, **text_opts)
         self.physical += len(r.tokens)
-        print(f"TEXT_TURN tokens={len(r.tokens)} cycles={tm.get('cycles', 0)} text_ms={tm.get('text_ms', 0):.1f} "
-              f"vision_ms={tm['vision_ms']:.1f} prefill_ms={tm['prefill_ms']:.1f} "
+        print(f"{'CHAT' if chat is not None else 'TEXT'}_TURN tokens={len(r.tokens)} cycles={tm.get('cycles', 0)} "
+              f"text_ms={tm.get('text_ms', 0):.1f} vision_ms={tm['vision_ms']:.1f} prefill_ms={tm['prefill_ms']:.1f} "
               f"turn_ms={(time.perf_counter() - t0) * 1e3:.1f} resident={m.preserved_len}", flush=True)
-        if r.route == "done":
+        if chat is not None:
+            self.chat_active = True
+        elif r.route == "done":
             emit(BackendTaskDoneEvent(L.done))
-        else:
-            self.last_text = obs          # the harness re-sends this frame next
+            return
+        if not getattr(obs, "proprioception_noise", False):
+            self.last_text = obs          # the harness sends this frame again next (after a chat reply too)
 
 
 class OraFlashRtBackend:
     """StreamingBackend over one resident OraRtx (one episode at a time on this GPU)."""
 
-    supports_chat_attachments = False
-    supports_decode_options_override = True   # per-observation action T / top-k; text is greedy (T = 0 only)
+    supports_chat_attachments = False         # chat stands on a robot observation: no uploads, no video
+    supports_decode_options_override = True   # per-observation text / action temperature and top-k
+    supports_proprioception_options = True    # the state text left out, or with the training noise
+    supports_chat_reasoning_override = True   # a chat reply without reasoning
 
     def __init__(self, model, speculate: bool = True):
         self.m = model

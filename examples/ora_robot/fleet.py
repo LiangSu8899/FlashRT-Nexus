@@ -11,6 +11,8 @@ Three parts (docs/fleet_serving.md):
     protocol's. After a reasoning turn the client sends the same frame again for the action: that turn is computed
     ahead as idle work under a capsule. The request then finds it done (or in flight: it lends the turn its class);
     a different observation cancels it and the capsule is restored (state and random stream: nothing of it remains).
+    An operator's chat message is a turn of its robot's episode that answers no chunk request: the robot is at rest
+    while it is answered, and the reply's verify rounds are scheduled among the other robots' stages like reasoning.
 
 The wire protocol, admission, cameras and contract fields are the official server's. See docs/robot_fleet.md.
 """
@@ -28,10 +30,10 @@ from flashrt_nexus.fleet import Fleet
 from flashrt_nexus.stage_scheduler import Cancelled, DeadlinePolicy
 
 if __package__:
-    from .provider import NotAhead, OraClient, OraProvider
+    from .provider import NotAhead, OraClient, OraProvider, model_request
     from .session import _same_observation
 else:   # run as a file
-    from provider import NotAhead, OraClient, OraProvider
+    from provider import NotAhead, OraClient, OraProvider, model_request
     from session import _same_observation
 
 _DONE = object()
@@ -45,7 +47,7 @@ class OraFleetSession:
         self.b, self.ctx, self.lease = backend, context, lease
         self.client = OraClient(context.prompt)
         self.closed = False
-        self.spec = None             # a finished predicted turn: (observation, capsule, rows before it, its events)
+        self.spec = None             # a finished predicted turn: (observation, capsule, host values, its events)
         self.spec_turn = None        # ... its turn in the scheduler
         self.spec_obs = None         # ... and the observation it predicts
         self.stats = lease.stats
@@ -94,13 +96,35 @@ class OraFleetSession:
             raise turn.error
         if lease.clock.waiting and not self.closed:
             lease.rest(again=0.002)      # the same frame comes again at once
-            if b.speculate and turn is not st and turn.result == "text":
+            if (b.speculate and turn is not st and turn.result == "text"
+                    and not getattr(observation, "proprioception_noise", False)):
                 self.spec_obs = observation
                 self.spec_turn = lease.idle(self._ahead(observation), "observe_ahead")
 
     async def infer_chat(self, chat: StreamingChat):
-        raise NotImplementedError("operator chat is not served by the native backend")
-        yield  # pragma: no cover
+        if chat.observation is None or getattr(chat, "attachment", None) is not None:
+            raise ValueError("native backend: operator chat needs a robot observation and takes no attachment")
+        lease, sched = self.lease, self.b.sched
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+        emit = lambda ev: loop.call_soon_threadsafe(q.put_nowait, ev)
+        st, self.spec_turn = self.spec_turn, None
+        if st is not None and not sched.finished(st):
+            sched.cancel(st)             # a predicted action turn in flight: undone before the chat's turn
+            self.stats["spec_cancelled"] += 1
+        turn = lease.aside(self._chat(chat, emit), "observe_rest", on_done=lambda t: emit(_DONE))
+        while True:
+            ev = await q.get()
+            if ev is _DONE:
+                break
+            yield ev
+        if turn.error is not None:
+            raise turn.error
+        if not self.closed:
+            lease.rest(again=0.002)      # the frame of the message comes again as an observation, for the action
+            if self.b.speculate and not getattr(chat.observation, "proprioception_noise", False):
+                self.spec_obs = chat.observation
+                self.spec_turn = lease.idle(self._ahead(chat.observation), "observe_ahead")
 
     async def reset(self) -> None:
         await asyncio.get_running_loop().run_in_executor(None, self.lease.reset, self.b.seed_of(self.ctx), self._clear)
@@ -122,8 +146,7 @@ class OraFleetSession:
         self.client.clear()
 
     def _request(self, obs: StreamingObservation) -> dict:
-        return dict(images=obs.images, state=obs.state, text_temperature=obs.text_temperature,
-                    action_temperature=obs.action_temperature, action_top_k=obs.action_top_k)
+        return model_request(obs, self.ctx)
 
     def _event(self, emit, kind: str, f: dict, predicted: bool = False):
         """A provider event as the protocol's. predicted: it was computed ahead of its request."""
@@ -157,34 +180,34 @@ class OraFleetSession:
                 "anti_stall.action_temperature": d["temperature"],
                 "anti_stall.next_action_temperature": d["next_temperature"]}))
 
-    def _rollback(self, cap, physical: int):
+    def _rollback(self, cap, host: tuple):
         """Back to the turn boundary. If that fails nothing runs on this episode until it is reset."""
         try:
             self.b.provider.restore(cap)
         except BaseException as e:
             self.lease.failed = e
             raise
-        self.client.physical = physical
+        self.client.set_host(host)
 
     def _ahead(self, obs: StreamingObservation):
         """The turn of the frame the client is about to send again, ahead of it, under a capsule."""
         if self.lease.failed is not None:
             return
         p, events = self.b.provider, []
-        cap, physical = p.snapshot(), self.client.physical
+        cap, host = p.snapshot(), self.client.host()
         try:
             yield from p.turn(self.b.fleet, self.client, emit=lambda kind, **f: events.append((kind, f)), ahead=True,
                               **self._request(obs))
-            self.spec = (obs, cap, physical, events)
+            self.spec = (obs, cap, host, events)
         except GeneratorExit:        # the scheduler is gone: no session is bound, nothing to undo
             raise
         except NotAhead:             # it reasons instead of acting: nothing to keep
             self.stats["spec_text"] += 1
-            self._rollback(cap, physical)
+            self._rollback(cap, host)
         except BaseException as e:   # cancelled (another frame came) or failed: back to the turn boundary
             if not isinstance(e, Cancelled):
                 _LOG.warning("Ora speculative turn failed, reverting to the last turn boundary", exc_info=True)
-            self._rollback(cap, physical)
+            self._rollback(cap, host)
             if isinstance(e, Cancelled):
                 raise
 
@@ -192,10 +215,10 @@ class OraFleetSession:
         """The predicted turn as this request's answer (its events only: may run off the worker), or its rollback."""
         if self.spec is None:
             return False
-        pred, cap, physical, events = self.spec
+        pred, cap, host, events = self.spec
         self.spec = None
         if not _same_observation(obs, pred):
-            self._rollback(cap, physical)         # the prediction was wrong: back to the turn boundary
+            self._rollback(cap, host)             # the prediction was wrong: back to the turn boundary
             self.stats["spec_misses"] += 1
             return False
         self.stats["spec_hits"] += 1
@@ -203,6 +226,18 @@ class OraFleetSession:
             if kind != "answered":
                 self._event(emit, kind, f, predicted=True)
         return True
+
+    def _chat(self, chat: StreamingChat, emit):
+        """An operator's message: a predicted turn that finished is rolled back first, then the provider's chat turn."""
+        self.lease.check()
+        if self.spec is not None:
+            _, cap, host, _ = self.spec
+            self.spec = None
+            self._rollback(cap, host)
+            self.stats["spec_misses"] += 1
+        return (yield from self.b.provider.turn(
+            self.b.fleet, self.client, emit=lambda kind, **f: self._event(emit, kind, f),
+            chat=dict(text=chat.text, thinking=bool(chat.enable_thinking)), **self._request(chat.observation)))
 
     def _turn(self, obs: StreamingObservation, emit):
         """One request: the predicted turn if it is this one, else the provider's turn with its events translated."""
@@ -232,8 +267,10 @@ class OraFleetSession:
 class OraFleetBackend:
     """StreamingBackend over one resident OraRtx for up to `robots` concurrent episodes."""
 
-    supports_chat_attachments = False
-    supports_decode_options_override = True   # per-observation action T / top-k; text is greedy (T = 0 only)
+    supports_chat_attachments = False         # chat stands on a robot observation: no uploads, no video
+    supports_decode_options_override = True   # per-observation text / action temperature and top-k
+    supports_proprioception_options = True    # the state text left out, or with the training noise
+    supports_chat_reasoning_override = True   # a chat reply without reasoning
 
     def __init__(self, model, robots: int = 2, budget_ms: float = 100.0, period_ms: float = 1000 * 5 / 30,
                  phase_hold_ms: float = 60.0, turnaround_ms: float = 12.0, startup_ms: float = 37.0,

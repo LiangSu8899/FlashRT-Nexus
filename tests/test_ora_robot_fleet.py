@@ -61,15 +61,20 @@ def load():
             spec.loader.exec_module(mod)
             out.append(mod)
         del sys.modules["session"], sys.modules["provider"], sys.modules["fleet"], sys.modules["targets"]
-    return out[3]
+    return out[3], out[1]
 
 
-fleet = load()
+fleet, provider = load()
 
 
-def obs(v):
-    return SimpleNamespace(images=(np.array([v]),), state=np.array([v]), action_top_k=None, action_temperature=None,
-                           text_temperature=None)
+def obs(v, **kw):
+    fields = dict(images=(np.array([v]),), state=np.array([v]), action_top_k=None, action_temperature=None,
+                  text_temperature=None)
+    return SimpleNamespace(**{**fields, **kw})
+
+
+def chat(v, text="what do you see?", thinking=True):
+    return SimpleNamespace(text=text, observation=obs(v), attachment=None, enable_thinking=thinking)
 
 
 class Slot(dict):
@@ -85,7 +90,9 @@ class FakeModel:
         self.route, self.active, self.log = route, None, []
         self.L = SimpleNamespace(is_action=lambda r: r == "action", done="done", horizon=5,
                                  tok=SimpleNamespace(decode=lambda ids, skip_special_tokens: "x" * len(ids)))
-        self.t_base, self.turn_rows, self.gate = 0.05, 1, None
+        self.t_base = self.t_base0 = 0.05
+        self.turn_rows, self.gate = 1, None
+        self.sampling = []                                             # set_action_sampling calls
         self.fail_act = self.fail_restore = self.hook = None
         self.fail_tail = self.fail_reset = self.reset_gate = None      # fail_tail: the session name whose tail fails
 
@@ -106,7 +113,7 @@ class FakeModel:
     preserved_len = property(lambda self: self.active["observed"])
 
     def set_action_sampling(self, t, k):
-        pass
+        self.sampling.append((t, k))
 
     def sampling_state(self):
         return (0.05, 0)
@@ -122,7 +129,7 @@ class FakeModel:
         self.active.update(cap, name=name)
         self.log.append((name, "restore"))
 
-    def observe(self, images, state, prompt=None, timing=None, reuse_vision=False):
+    def observe(self, images, state, prompt=None, timing=None, reuse_vision=False, text=None, reply=None):
         s = self.active
         if self.gate is not None:
             self.gate.wait(5)
@@ -130,7 +137,10 @@ class FakeModel:
             self.hook()
         timing.update(vision_ms=0, prefill_ms=0, route_ms=0)
         s["observed"] += 1
-        self.log.append((s["name"], "observe", int(images[0][0])))
+        if reply is not None:               # an operator's message: the text route, on the frames or as text alone
+            self.log.append((s["name"], "chat", None if images is None else int(images[0][0]), text, reply))
+            return "text"
+        self.log.append((s["name"], "observe", int(images[0][0])) + (() if state is not None else ("no state",)))
         return self.route(s)
 
     def act(self, timing):
@@ -162,8 +172,10 @@ class FakeModel:
         self.active["tail"] = True
         self.log.append((self.active["name"], "tail"))
 
-    def think_begin(self):
+    def think_begin(self, **options):
         self.active["rounds"] = 0
+        if options:
+            self.log.append((self.active["name"], "text options", options))
 
     def think_done(self):
         return self.active["rounds"] >= 3
@@ -228,6 +240,77 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ea[1].kw["actions"], ["a"])
         self.assertEqual(eb[1].kw["actions"], ["b"])
         self.assertEqual((a.slot["acted"], b.slot["acted"]), (2, 1))
+
+    async def test_operator_chat_is_a_text_turn_on_the_observation_then_text_alone(self):
+        (a,) = await self.start(lambda s: "action", robots=1)
+        await self.infer(a, obs(1))
+        e = [x async for x in a.infer_chat(chat(2))]
+        self.assertEqual(self.kinds(e), ["BackendRouteEvent"] + ["BackendTextDeltaEvent"] * 3)
+        self.assertEqual(e[0].route, Route.TEXT)
+        e = [x async for x in a.infer_chat(chat(3, "and now?", thinking=False))]
+        self.assertEqual(self.kinds(e), ["BackendRouteEvent"] + ["BackendTextDeltaEvent"] * 3)
+        chats = [x for x in self.m.log if x[1] in ("chat", "text options")]
+        keep = dict(temperature=None, top_k=None, keep_done=False)       # task-done is not a chat token
+        self.assertEqual(chats, [("a", "chat", 2, "what do you see?", "think"), ("a", "text options", keep),
+                                 ("a", "chat", None, "and now?", "direct"), ("a", "text options", keep)])
+        await self.infer(a, obs(4))                         # an action turn ends the chat
+        await self.idle()
+        [x async for x in a.infer_chat(chat(5))]
+        self.assertEqual([x for x in self.m.log if x[1] == "chat"][-1], ("a", "chat", 5, "what do you see?", "think"))
+        self.assertEqual(a.stats["late"], 0)
+
+    async def test_operator_chat_rolls_back_a_predicted_turn_and_its_frame_is_computed_ahead(self):
+        (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1)
+        await self.infer(a, obs(1))
+        await self.idle()                                   # the frame's turn was computed ahead
+        self.assertIsNotNone(a.spec)
+        [x async for x in a.infer_chat(chat(1))]
+        at = next(i for i, x in enumerate(self.m.log) if x[1] == "chat")
+        self.assertEqual(self.m.log[at - 1], ("a", "restore"))          # ... and is not the operator's message
+        self.assertEqual(a.stats["spec_misses"], 1)
+        await self.idle()                                   # the message's frame comes again: its turn, ahead
+        n = len(self.m.log)
+        e = await self.infer(a, obs(1))
+        self.assertEqual(e[1].kw["timing"]["speculative"], 1.0)
+        self.assertEqual((len(self.m.log), a.stats["spec_hits"]), (n, 1))
+        [x async for x in a.infer_chat(chat(2))]
+        await self.idle()
+        e = await self.infer(a, obs(3))                     # another frame after a chat: the capsule is restored
+        self.assertNotIn("speculative", e[1].kw["timing"])
+        self.assertEqual(self.m.log[-3:], [("a", "restore"), ("a", "observe", 3), ("a", "act")])
+
+    async def test_chat_runs_between_another_robots_requests(self):
+        a, b = await self.start(lambda s: "action", speculate=False)
+        await self.infer(a, obs(1))
+        ea, eb = await asyncio.gather(self.collect_chat(a, chat(2)), self.infer(b, obs(3)))
+        self.assertEqual(self.kinds(ea), ["BackendRouteEvent"] + ["BackendTextDeltaEvent"] * 3)
+        self.assertEqual(eb[1].kw["actions"], ["b"])
+
+    @staticmethod
+    async def collect_chat(session, c):
+        return [x async for x in session.infer_chat(c)]
+
+    async def test_chat_without_an_observation_is_refused(self):
+        (a,) = await self.start(lambda s: "action", robots=1)
+        with self.assertRaisesRegex(ValueError, "needs a robot observation"):
+            [x async for x in a.infer_chat(SimpleNamespace(text="hi", observation=None, attachment=None))]
+
+    async def test_decode_options_are_the_observations_then_the_common_ones_then_the_servers(self):
+        (a,) = await self.start(lambda s: "text" if s["observed"] in (1, 3) else "action", robots=1, speculate=False)
+        await self.infer(a, obs(1))                                             # nothing given: the server's
+        await self.infer(a, obs(2, temperature=0.3, top_k=7))                   # the common fields
+        await self.infer(a, obs(3, temperature=0.3, top_k=7, text_temperature=0.1, text_top_k=10))
+        await self.infer(a, obs(4, temperature=0.3, action_temperature=0.6))
+        self.assertEqual(self.m.sampling, [(0.05, None), (0.3, 7), (0.3, 7), (0.6, None)])
+        self.assertEqual([x[2] for x in self.m.log if x[1] == "text options"],
+                         [dict(temperature=0.1, top_k=10, keep_done=True)])
+
+    async def test_proprioception_off_leaves_the_state_out(self):
+        (a,) = await self.start(lambda s: "action", robots=1)
+        await self.infer(a, obs(1, proprioception_enabled=False))
+        await self.infer(a, obs(2, proprioception_enabled=True))
+        self.assertEqual([x for x in self.m.log if x[1] == "observe"],
+                         [("a", "observe", 1, "no state"), ("a", "observe", 2)])
 
     async def test_reasoning_turn_then_predicted_frame_is_served_from_the_speculative_turn(self):
         (a,) = await self.start(lambda s: "text" if s["observed"] == 1 else "action", robots=1)
@@ -563,6 +646,32 @@ class ProgramByCard(unittest.TestCase):
         for cap in ((12, 1), (10, 0), (8, 6), (8, 9), (7, 5)):
             with self.assertRaisesRegex(RuntimeError, f"no FlashRT Ora program for SM {cap[0]}.{cap[1]}"):
                 self.model(cap)
+
+
+class TextDisplayTest(unittest.TestCase):
+    """A text turn's tokens as the fragments the official backend shows."""
+
+    def setUp(self):
+        self.provider = provider
+        words = {1: "<think>", 2: "\n", 3: "I see", 4: " a mug", 5: "</think>", 6: "<|im_end|>", 8: "\ufffd", 9: "é"}
+
+        def decode(ids, skip_special_tokens):
+            out = "".join(words[i] for i in ids)
+            return out.replace("\ufffd" + "é", "é")           # 8 then 9: one character in two tokens
+        self.L = SimpleNamespace(think=1, done=7, im_end=6, tok=SimpleNamespace(decode=decode))
+
+    def test_control_tokens_are_not_shown_and_nothing_after_the_stop(self):
+        d = self.provider.TextDisplay(self.L)
+        self.assertEqual(d.feed([1, 2, 3]), ((2, 3), "\nI see"))
+        self.assertEqual(d.feed([4, 5]), ((4, 5), " a mug</think>"))
+        self.assertIsNone(d.feed([6, 2]))                    # the stop token and the newline after it
+        self.assertIsNone(d.feed([7]))
+
+    def test_a_fragment_ends_at_a_complete_character(self):
+        d = self.provider.TextDisplay(self.L)
+        self.assertEqual(d.feed([3]), ((3,), "I see"))
+        self.assertIsNone(d.feed([8]))                       # half a character: nothing yet
+        self.assertEqual(d.feed([9]), ((8, 9), "é"))
 
 
 if __name__ == "__main__":

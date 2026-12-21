@@ -149,6 +149,13 @@ class Lease:
             return self._queue(gen, rest_stage or stage, TEXT, None, on_done)
         return self._queue(gen, stage, ACTION, a.due, on_done)
 
+    def aside(self, gen: Generator, stage: str, on_done=None) -> Turn:
+        """Queue a turn that answers no chunk request (an operator's question to the model): the client is at rest
+        from here on (its next chunk sets its phase anew) and the turn is served as a resting client's request is,
+        before reasoning stages and without a deadline."""
+        self.rest()
+        return self._queue(gen, stage, TEXT, None, on_done)
+
     def idle(self, gen: Generator, stage: str) -> Turn:
         """Work nobody waits for yet (a predicted request): after everything else, and cancellable."""
         return self._queue(gen, stage, IDLE)
