@@ -41,10 +41,10 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
 
 if __package__:
     from .media import media_tokens
-    from .provider import TextDisplay, VisionCandidate, model_request, same_request
+    from .provider import TextDisplay, VisionCandidate, model_frames, model_request, same_request
 else:   # run as a file
     from media import media_tokens
-    from provider import TextDisplay, VisionCandidate, model_request, same_request
+    from provider import TextDisplay, VisionCandidate, model_frames, model_request, same_request
 
 _LOG = logging.getLogger(__name__)
 _DONE = object()
@@ -182,7 +182,7 @@ class OraFlashRtSession:
         suffix = self.host.get().authored_suffix(prefill.reasoning, m.max_text)
         req = model_request(prefill.observation, self.ctx)
         reuse = self.vision.matches(req["images"])
-        m.observe(req["images"], req["state"], prompt=self.ctx.prompt if m.opening else None, timing={},
+        m.observe(model_frames(req["images"]), req["state"], prompt=self.ctx.prompt if m.opening else None, timing={},
                   reuse_vision=reuse, other_cameras=True)
         if not reuse:
             self.vision.keep(req["images"])
@@ -203,7 +203,8 @@ class OraFlashRtSession:
             used = m.sampling_state()
             tm = {}
             reuse = self.vision.matches(req["images"])     # (a chat message of text alone encoded no frames)
-            route = m.observe(req["images"], req["state"], timing=tm, reuse_vision=reuse, other_cameras=True)
+            route = m.observe(model_frames(req["images"]), req["state"], timing=tm, reuse_vision=reuse,
+                              other_cameras=True)
             if not reuse:
                 self.vision.keep(req["images"])
             if m.L.is_action(route):
@@ -281,7 +282,8 @@ class OraFlashRtSession:
         else:
             reuse = self.vision.matches(req["images"])
             kw = {} if chat is None else dict(text=chat.text, reply="think" if chat.enable_thinking else "direct")
-            route = m.observe(req["images"], req["state"], prompt=self.ctx.prompt if m.opening else None, timing=tm,
+            route = m.observe(model_frames(req["images"]), req["state"], prompt=self.ctx.prompt if m.opening else None,
+                              timing=tm,
                               reuse_vision=reuse, other_cameras=True, **kw)
             if not reuse:
                 self.vision.keep(req["images"])

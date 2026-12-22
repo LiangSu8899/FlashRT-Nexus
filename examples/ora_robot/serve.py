@@ -33,14 +33,14 @@ from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
 if __package__:
     from .fleet import OraFleetBackend  # noqa: E402
     from .media import LazyHost  # noqa: E402
-    from .provider import ora_model  # noqa: E402
+    from .provider import DeviceFrame, ora_model  # noqa: E402
     from .session import OraFlashRtBackend  # noqa: E402
 else:   # run as a file
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # flashrt_nexus
     from fleet import OraFleetBackend  # noqa: E402
     from media import LazyHost  # noqa: E402
-    from provider import ora_model  # noqa: E402
+    from provider import DeviceFrame, ora_model  # noqa: E402
     from session import OraFlashRtBackend  # noqa: E402
 
 EMBODIMENT = "xdof_bimanual_chunk_rel_eef_rot6d_measured_anchor"
@@ -87,6 +87,77 @@ class _ParallelJpegServer(StreamingInferenceServer):
             self._decoded.clear()
 
 
+class _GpuJpegServer(StreamingInferenceServer):
+    """The official server with the cameras' JPEGs decoded on the GPU (nvJPEG through torchvision, one batch per
+    observation) and left there: the model reads the frames without a host copy. Each image's header is checked by
+    the official rule first (JPEG, RGB, the contract's size), then the pixels are decoded on the device; an image
+    nvJPEG refuses goes to the official decoder, which decodes it or raises its own error. nvJPEG's chroma upsampling
+    and IDCT are not libjpeg's: the pixels differ slightly from the default decoder's (README, --gpu-jpeg)."""
+
+    def __init__(self, *args, **kwargs):
+        import ora.inference.streaming.server as srv
+
+        super().__init__(*args, **kwargs)
+        self._decoded = {}
+        self._stream = torch.cuda.Stream()
+        decoded, decode = self._decoded, srv.decode_jpeg_rgb
+
+        def lookup(payload, shape):
+            hit = decoded.pop(id(payload), None)
+            if hit is None or hit[0] is not payload or hit[1] != shape:
+                return decode(payload, shape)
+            if isinstance(hit[2], BaseException):
+                raise hit[2]
+            return hit[2]
+
+        srv.decode_jpeg_rgb = lookup
+
+    @staticmethod
+    def _header(payload, shape):
+        """The official decoder's checks before it allocates pixels (ora.robot.protocol.decode_jpeg_rgb)."""
+        from io import BytesIO
+
+        from PIL import Image
+
+        from ora.robot.protocol import ProtocolError
+        try:
+            with Image.open(BytesIO(payload), formats=("JPEG",)) as image:
+                if image.mode != "RGB" or (image.height, image.width, 3) != tuple(shape):
+                    raise ProtocolError(f"JPEG camera dimensions or mode differ from expected {shape} RGB")
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise ProtocolError("Invalid observation JPEG") from exc
+
+    def _observation_from_message(self, message, camera_shapes=None):
+        if message.get("image_encoding") == "jpeg":
+            images = tuple(message.get("images") or ())
+            shapes = self.config.camera_shapes if camera_shapes is None else camera_shapes
+            if len(images) == len(shapes) and sum(h * w * c for h, w, c in shapes) <= self.config.max_message_size:
+                from torchvision.io import ImageReadMode, decode_jpeg
+
+                ok = []
+                for im, sh in zip(images, shapes):
+                    try:
+                        self._header(im, sh)
+                        ok.append((im, sh))
+                    except BaseException as e:   # raised where the official parser decodes this image
+                        self._decoded[id(im)] = (im, sh, e)
+                try:
+                    with torch.cuda.stream(self._stream):
+                        data = [torch.frombuffer(bytearray(im), dtype=torch.uint8) for im, _ in ok]
+                        frames = [t.permute(1, 2, 0).contiguous()
+                                  for t in decode_jpeg(data, device="cuda", mode=ImageReadMode.RGB)] if data else []
+                    self._stream.synchronize()
+                    for (im, sh), t in zip(ok, frames):
+                        if tuple(t.shape) == tuple(sh):
+                            self._decoded[id(im)] = (im, sh, DeviceFrame(t, bytes(im)))
+                except RuntimeError:             # nvJPEG refused one: the official decoder takes these images
+                    pass
+        try:
+            return super()._observation_from_message(message, camera_shapes)
+        finally:
+            self._decoded.clear()
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -115,6 +186,8 @@ def main():
     ap.add_argument("--no-graphs", action="store_true")
     ap.add_argument("--no-speculate", action="store_true", help="no speculative turn for the re-sent frame")
     ap.add_argument("--serial-jpeg", action="store_true", help="decode the cameras' JPEGs one after another")
+    ap.add_argument("--gpu-jpeg", action="store_true",
+                    help="decode the cameras' JPEGs on the GPU (nvJPEG): faster, pixels differ slightly from libjpeg's")
     ap.add_argument("--robots", type=int, default=1, help="concurrent episodes; > 1 (or --fleet): stage scheduler")
     ap.add_argument("--fleet", action="store_true", help="the fleet backend also for one robot")
     ap.add_argument("--no-batch", action="store_true", help="fleet: action turns never share their weight passes")
@@ -169,7 +242,7 @@ def main():
                               norm_stats=norm_stats, turns=a.startup_warmup_turns,
                               prompt=a.startup_warmup_prompt or DEFAULT_WARMUP_PROMPT)
 
-    server = (StreamingInferenceServer if a.serial_jpeg else _ParallelJpegServer)(
+    server = (_GpuJpegServer if a.gpu_jpeg else StreamingInferenceServer if a.serial_jpeg else _ParallelJpegServer)(
         backend,
         StreamingServerCfg(
             checkpoint_sha256=_sha256(a.policy / "model.safetensors"),

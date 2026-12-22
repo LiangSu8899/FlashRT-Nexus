@@ -39,6 +39,34 @@ def ora_model(policy, drafter=None, camera_shapes=((450, 600),) * 3, device="cud
     return Program(policy, drafter, camera_shapes=camera_shapes, device=device, **kw)
 
 
+class DeviceFrame:
+    """A camera frame decoded on the device (serve.py --gpu-jpeg): the HWC uint8 tensor the model reads, and the JPEG
+    bytes it was decoded from. Two such frames are the same frame when their bytes are (the decoder is
+    deterministic), so a re-sent frame is recognized without reading pixels back from the device."""
+    __slots__ = ("tensor", "payload")
+    dtype = np.dtype(np.uint8)
+    ndim = 3
+
+    def __init__(self, tensor, payload):
+        self.tensor, self.payload = tensor, payload
+
+    @property
+    def shape(self) -> tuple:
+        return tuple(self.tensor.shape)
+
+
+def same_frame(a, b) -> bool:
+    """Byte-equal frames: host arrays by their pixels, device frames by the JPEG bytes they were decoded from."""
+    if isinstance(a, DeviceFrame) or isinstance(b, DeviceFrame):
+        return isinstance(a, DeviceFrame) and isinstance(b, DeviceFrame) and a.payload == b.payload
+    return a.shape == b.shape and np.array_equal(a, b)
+
+
+def model_frames(images) -> list:
+    """What the program's observe() takes: host arrays as they are, device frames as their tensors."""
+    return [im.tensor if isinstance(im, DeviceFrame) else im for im in images]
+
+
 class VisionCandidate:
     """Last encoded frames; an observation whose frames are byte-equal reuses the encoded tokens."""
 
@@ -48,13 +76,13 @@ class VisionCandidate:
 
     def matches(self, images) -> bool:
         ok = self.frames is not None and len(images) == len(self.frames) and all(
-            a.shape == b.shape and np.array_equal(a, b) for a, b in zip(images, self.frames))
+            same_frame(a, b) for a, b in zip(images, self.frames))
         self.hits += ok
         self.misses += not ok
         return ok
 
     def keep(self, images):
-        self.frames = [np.array(im, copy=True) for im in images]
+        self.frames = [im if isinstance(im, DeviceFrame) else np.array(im, copy=True) for im in images]
 
     def clear(self):
         self.frames = None
@@ -85,7 +113,7 @@ def same_request(a: dict, b: dict) -> bool:
     """Two requests give the model the same inputs (frames, state, decode options), byte for byte."""
     same = lambda x, y: (x is None and y is None) or (x is not None and y is not None and x.shape == y.shape
                                                       and np.array_equal(x, y))
-    return (len(a["images"]) == len(b["images"]) and all(same(x, y) for x, y in zip(a["images"], b["images"]))
+    return (len(a["images"]) == len(b["images"]) and all(same_frame(x, y) for x, y in zip(a["images"], b["images"]))
             and same(a["state"], b["state"])
             and all(a[k] == b[k] for k in ("text_temperature", "text_top_k", "action_temperature", "action_top_k")))
 
@@ -236,7 +264,7 @@ class OraProvider:
         else:
             reuse = client.vision.matches(images)
             kw = {} if chat is None else dict(text=chat["text"], reply="think" if chat["thinking"] else "direct")
-            route = m.observe(images, state, prompt=client.prompt if m.opening else None, timing=tm,
+            route = m.observe(model_frames(images), state, prompt=client.prompt if m.opening else None, timing=tm,
                               reuse_vision=reuse, other_cameras=True, **kw)
             if not reuse:
                 client.vision.keep(images)
