@@ -27,6 +27,7 @@ TARGETS = (
     Target((12, 0), "RTX 50 series, RTX PRO 6000 Blackwell", "sm120", "flash_rt.models.ora.program_rtx", "OraRtx",
            ("mixed",)),
     Target((11, 0), "Jetson AGX Thor", "sm110", "flash_rt.models.ora.pipeline_thor", "OraThor", ("mixed",)),
+    Target((10, 0), "B200", "sm100", "flash_rt.models.ora.pipeline_sm100", "OraSm100", ("mixed",)),
     Target((9, 0), "H100, H200", "sm90", "flash_rt.models.ora.pipeline_rtx_sm90", "OraRtxSm90", ("fp8", "mixed")),
     Target((8, 0), "A100, A800", "sm80", "flash_rt.models.ora.pipeline_rtx_sm80", "OraRtxSm80", ("mixed",)),
 )
