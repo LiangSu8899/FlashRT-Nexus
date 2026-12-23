@@ -174,3 +174,62 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         await self.infer(observation(2))
         self.model.restore.assert_called_once_with("before")
         self.assertEqual(self.model.act.call_count, 2)
+
+
+class DeviceFrameTest(unittest.TestCase):
+    """A frame decoded on the device: what the model takes, what equality means, and its pixels as an array."""
+
+    def setUp(self):
+        names = ora.model_frames.__globals__                 # the provider module the session imported
+        self.provider = SimpleNamespace(**{k: names[k] for k in ("DeviceFrame", "model_frames", "same_frame")})
+        self.pixels = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(2, 3, 3)
+        self.reads = 0
+
+        def cpu():
+            self.reads += 1
+            return SimpleNamespace(numpy=lambda: self.pixels)
+        self.tensor = SimpleNamespace(shape=self.pixels.shape, cpu=cpu)
+
+    def test_model_takes_the_tensor_and_equality_is_the_payload(self):
+        p = self.provider
+        a, b, c = p.DeviceFrame(self.tensor, b"jpeg-1"), p.DeviceFrame(object(), b"jpeg-1"), p.DeviceFrame(object(), b"jpeg-2")
+        self.assertEqual(a.shape, (2, 3, 3))
+        self.assertIs(p.model_frames([a, self.pixels])[0], self.tensor)
+        self.assertTrue(p.same_frame(a, b))
+        self.assertFalse(p.same_frame(a, c))
+        self.assertFalse(p.same_frame(a, self.pixels))
+        self.assertEqual(self.reads, 0)                      # nothing above read the pixels back
+
+    def test_array_users_get_the_pixels_read_back_once(self):
+        frame = self.provider.DeviceFrame(self.tensor, b"jpeg")
+        self.assertTrue(np.array_equal(np.asarray(frame), self.pixels))
+        self.assertEqual(np.asarray(frame, dtype=np.float32).dtype, np.float32)
+        self.assertIs(frame.host(), self.pixels)
+        self.assertEqual(self.reads, 1)
+
+    def test_media_chat_is_handed_host_arrays(self):
+        """The official adapter lowers a chat with media through PIL: it gets the frames' pixels, not the frames."""
+        import dataclasses
+        root = Path(__file__).resolve().parents[1]
+        with patch.object(sys, "path", [str(root / "examples" / "ora_robot"), *sys.path]):
+            media = importlib.import_module("media")
+
+        @dataclasses.dataclass(frozen=True)
+        class Obs:
+            images: tuple
+            state: object = None
+
+        @dataclasses.dataclass(frozen=True)
+        class Chat:
+            observation: object
+            text: str = "what is this?"
+
+        plain = np.zeros((2, 3, 3), np.uint8)
+        chat = Chat(Obs((self.provider.DeviceFrame(self.tensor, b"jpeg"), plain)))
+        out = media.host_chat(chat)
+        self.assertIs(out.observation.images[0], self.pixels)
+        self.assertIs(out.observation.images[1], plain)
+        self.assertEqual(out.text, chat.text)
+        self.assertIs(media.host_chat(Chat(None)).observation, None)
+        untouched = Chat(Obs((plain,)))
+        self.assertIs(media.host_chat(untouched), untouched)

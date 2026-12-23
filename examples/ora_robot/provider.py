@@ -39,6 +39,46 @@ def ora_model(policy, drafter=None, camera_shapes=((450, 600),) * 3, device="cud
     return Program(policy, drafter, camera_shapes=camera_shapes, device=device, **kw)
 
 
+class DeviceFrame:
+    """A camera frame decoded on the device (serve.py --jpeg device / nvjpeg): the HWC uint8 tensor the model reads,
+    and the JPEG bytes it was decoded from. Two such frames are the same frame when their bytes are (the decoder is
+    deterministic), so a re-sent frame is recognized without reading pixels back from the device.
+
+    host() is a host copy of the pixels, read back once on first use (numpy takes the frame through it; the
+    official adapter is handed host arrays: media.host_chat)."""
+    __slots__ = ("tensor", "payload", "_host")
+    dtype = np.dtype(np.uint8)
+    ndim = 3
+
+    def __init__(self, tensor, payload):
+        self.tensor, self.payload, self._host = tensor, payload, None
+
+    @property
+    def shape(self) -> tuple:
+        return tuple(self.tensor.shape)
+
+    def host(self) -> np.ndarray:
+        if self._host is None:
+            self._host = self.tensor.cpu().numpy()
+        return self._host
+
+    def __array__(self, dtype=None, copy=None):
+        a = self.host()
+        return a if dtype is None else a.astype(dtype)
+
+
+def same_frame(a, b) -> bool:
+    """Byte-equal frames: host arrays by their pixels, device frames by the JPEG bytes they were decoded from."""
+    if isinstance(a, DeviceFrame) or isinstance(b, DeviceFrame):
+        return isinstance(a, DeviceFrame) and isinstance(b, DeviceFrame) and a.payload == b.payload
+    return a.shape == b.shape and np.array_equal(a, b)
+
+
+def model_frames(images) -> list:
+    """What the program's observe() takes: host arrays as they are, device frames as their tensors."""
+    return [im.tensor if isinstance(im, DeviceFrame) else im for im in images]
+
+
 class VisionCandidate:
     """Last encoded frames; an observation whose frames are byte-equal reuses the encoded tokens."""
 
@@ -48,13 +88,13 @@ class VisionCandidate:
 
     def matches(self, images) -> bool:
         ok = self.frames is not None and len(images) == len(self.frames) and all(
-            a.shape == b.shape and np.array_equal(a, b) for a, b in zip(images, self.frames))
+            same_frame(a, b) for a, b in zip(images, self.frames))
         self.hits += ok
         self.misses += not ok
         return ok
 
     def keep(self, images):
-        self.frames = [np.array(im, copy=True) for im in images]
+        self.frames = [im if isinstance(im, DeviceFrame) else np.array(im, copy=True) for im in images]
 
     def clear(self):
         self.frames = None
@@ -85,7 +125,7 @@ def same_request(a: dict, b: dict) -> bool:
     """Two requests give the model the same inputs (frames, state, decode options), byte for byte."""
     same = lambda x, y: (x is None and y is None) or (x is not None and y is not None and x.shape == y.shape
                                                       and np.array_equal(x, y))
-    return (len(a["images"]) == len(b["images"]) and all(same(x, y) for x, y in zip(a["images"], b["images"]))
+    return (len(a["images"]) == len(b["images"]) and all(same_frame(x, y) for x, y in zip(a["images"], b["images"]))
             and same(a["state"], b["state"])
             and all(a[k] == b[k] for k in ("text_temperature", "text_top_k", "action_temperature", "action_top_k")))
 
@@ -132,6 +172,7 @@ class OraClient:
         self.chat_active = False             # an operator chat is under way: its next message is text alone
         self.turns = 0                       # turns of this episode so far (the first one carries the task prompt)
         self.resident = 0                    # rows the episode keeps (the model's preserved length after its last turn)
+        self.own_sampling = False            # a request of this episode named its own action sampling
 
     def host(self) -> tuple:
         """The host values a rolled-back turn must give back (with the model's capsule)."""
@@ -142,19 +183,36 @@ class OraClient:
 
 
 class OraProvider:
-    def __init__(self, model, sessions: int, batch: bool = True, log_text: bool = True):
+    def __init__(self, model, sessions: int, batch: bool = True, log_text: bool = True, batch_observe: bool = True):
         self.m, self.log_text = model, log_text
         self.batch = bool(batch and sessions > 1 and getattr(model, "batch_ok", lambda n: False)(2))
+        # steady observations of several robots in shared weight passes: a model made with room for them
+        # (OraRtx.observe_batch_ok: max_turn_rows of 2..4 turns)
+        ok = getattr(model, "observe_batch_ok", lambda n: False)
+        self.obs_sizes = tuple(n for n in (2, 3, 4) if self.batch and batch_observe and ok(n))
+        # the tails of a shared action turn in one pass (OraRtx.act_finish_batch), next to shared observations and
+        # where the program says each robot's state is its own tail's
+        ok_t = getattr(model, "tail_batch_ok", lambda n: False)
+        self.tail_sizes = tuple(n for n in (2, 3, 4) if self.obs_sizes and getattr(model, "tail_batch_exact", False)
+                                and ok_t(n))
 
     # ------------------------------------------------------------------------------------------ the contract
     def describe(self) -> dict:
         act = {"shared": (2, 3, 4), "exact": True, "after": "observe"} if self.batch else {}
-        return {"stages": {"observe": {}, "act": act, "act_own": {}, "tail": {}, "round": {}, "think_end": {}},
+        # a steady observation waits at "observe" after its host-side arrival step ("arrive", no session bound):
+        # the ones that wait together run it in shared weight passes (the model says whether its bits are a solo
+        # turn's: OraRtx.observe_batch_exact)
+        obs = ({"shared": self.obs_sizes, "exact": bool(getattr(self.m, "observe_batch_exact", False)),
+                "after": "arrive"} if self.obs_sizes else {})
+        est = {"observe": 0.034, "observe_rest": 0.034, "observe_ahead": 0.024, "act": 0.017, "act_own": 0.020,
+               "actx2": 0.019, "actx3": 0.021, "actx4": 0.023, "round": 0.008, "think_end": 0.004, "tail": 0.004,
+               "arrive": 0.0002, "think_begin": 0.004}
+        tail = {"shared": self.tail_sizes, "exact": True} if self.tail_sizes else {}
+        return {"stages": {"arrive": {}, "observe": obs, "act": act, "act_own": {}, "tail": tail, "round": {},
+                           "think_begin": {}, "think_end": {}},
                 "request": ("observe", "act"), "idle": ("tail",),
                 # first values (RTX PRO 6000); the scheduler replaces them with what it measures
-                "estimates": {"observe": 0.034, "observe_rest": 0.034, "observe_ahead": 0.024, "act": 0.017,
-                              "act_own": 0.020, "actx2": 0.019, "actx3": 0.021, "actx4": 0.023, "round": 0.008,
-                              "think_end": 0.004, "tail": 0.004}}
+                "estimates": est}
 
     def open_session(self, seed):
         return self.m.new_session(seed=0 if seed is None else seed)
@@ -173,8 +231,37 @@ class OraProvider:
 
     def run_shared(self, stage: str, sessions):
         tm = {}
+        if stage == "observe":                 # the frames and states their arrival steps left on the sessions
+            ins, info = [s.obs_in for s in sessions], []
+            routes = self.m.observe_batch(sessions, [i[0] for i in ins], [i[1] for i in ins], timing=tm,
+                                          reuse=[i[2] for i in ins], info=info)
+            tm["shared_obs"] = float(len(sessions))
+            return [(r, dict(tm), inf) for r, inf in zip(routes, info)]
+        if stage == "tail":                    # the tail rows of their shared action turn, one pass for all
+            self.m.act_finish_batch(sessions)
+            self.m.wait()                      # (the stage's time is then the tails': what the scheduler plans with)
+            return [True] * len(sessions)
         rs = self.m.act_batch(sessions, timing=tm)
         return [(r, tm["action_ms"], len(sessions)) for r in rs]
+
+    def _own_sampling(self, action_temperature, action_top_k) -> bool:
+        """The request names an action sampling other than the server's."""
+        m = self.m
+        return not (action_temperature in (None, m.t_base0) and action_top_k in (None, getattr(m, "k_action", None)))
+
+    def can_share(self, client: OraClient, images, state, text_temperature=None, action_temperature=None,
+                  action_top_k=None, text_top_k=None, **other) -> bool:
+        """May this request's observation run with other robots' (turn(share_observe=True))? A steady robot turn
+        on the program's cameras with the server's sampling: not an episode's first turn, no operator chat."""
+        if not self.obs_sizes or client.turns == 0 or state is None or client.chat_active or client.own_sampling:
+            return False
+        if other or self._own_sampling(action_temperature, action_top_k):
+            return False
+        m = self.m                             # (an option that names the server's own setting changes nothing)
+        if not (text_temperature in (None, m.text_T) and text_top_k in (None, m.text_k)):
+            return False
+        bufs = self.m.prep.frames
+        return len(images) == len(bufs) and all(tuple(im.shape) == tuple(b.shape) for im, b in zip(images, bufs))
 
     def prepare(self, sessions):
         """The model's CUDA graphs: the single-session programs, then the shared action turn of every group of
@@ -182,6 +269,8 @@ class OraProvider:
         self.m.capture_all()
         if self.batch:
             self.m.capture_action_batches(sessions)
+            if self.obs_sizes:                 # the shared observation's towers, plans and graphs, before serving
+                self.m.capture_observe_batches(sessions, self.obs_sizes)
             self.m.activate(sessions[0])       # the worker's binding stays what the scheduler believes
 
     def close(self):
@@ -197,7 +286,7 @@ class OraProvider:
 
     def turn(self, fleet, client: OraClient, images, state, emit, text_temperature=None, action_temperature=None,
              action_top_k=None, ahead: bool = False, text_top_k=None, chat: dict | None = None,
-             prefix: dict | None = None, prefill=None):
+             prefix: dict | None = None, prefill=None, session=None, share_observe: bool = False):
         """One request as stages (the scheduler binds the model to the client's session before each). emit(kind,
         **fields) is what the client should hear:
           route     action: bool, token
@@ -212,17 +301,38 @@ class OraProvider:
         False; the first message of a chat stands on the observation, the next ones are text alone until an action
         turn. prefix: a chat turn the host prepared (media.OraHost.prepare_media: uploaded media, or no observation)
         instead of the frames. prefill: the tokens of an assistant turn written by someone else, appended after the
-        observation without decoding."""
+        observation without decoding.
+        share_observe (the caller asked can_share(), and queued the turn with its first stage unbound): the turn
+        starts with its arrival step -- the frames and the state are left on `session` -- and waits at the shared
+        stage "observe". Served with other robots it goes on without a session bound until its next stage of its
+        own; served alone it is an ordinary turn from there."""
         m, L = self.m, self.m.L
         t0 = time.perf_counter()
-        m.set_action_sampling(m.t_base0 if action_temperature is None else action_temperature, None)
+        bound, info, reuse = True, None, None
+        if share_observe:
+            reuse = client.vision.matches(images)
+            if not reuse:
+                client.vision.keep(images)
+            session.obs_in = (model_frames(images), state, reuse)
+            got = yield fleet.unit("observe")
+            session.obs_in = None
+            if got is not None:                # it ran with other robots' observations: nothing is bound here
+                bound = False
+                route, tm_obs, info = got
+        if self._own_sampling(action_temperature, action_top_k):
+            client.own_sampling = True
+        if bound:
+            m.set_action_sampling(m.t_base0 if action_temperature is None else action_temperature, None)
         own_k = action_top_k if action_top_k not in (None, getattr(m, "k_action", None)) else None
         text_opts = {}
         if text_temperature is not None or text_top_k is not None or chat is not None:
             text_opts = dict(temperature=text_temperature, top_k=text_top_k, keep_done=chat is None)
         tm = {}
         rows = None
-        if prefix is not None:                 # the host's lowering: media tokens of any size, lifetime segments
+        if not bound:
+            tm.update(tm_obs)
+            rows = info["turn_rows"]
+        elif prefix is not None:               # the host's lowering: media tokens of any size, lifetime segments
             reuse = False
             tv = time.perf_counter()
             media = media_tokens(m, prefix)
@@ -234,11 +344,13 @@ class OraProvider:
             reuse = False
             route = m.observe(None, None, timing=tm, text=chat["text"], reply="think" if chat["thinking"] else "direct")
         else:
-            reuse = client.vision.matches(images)
+            fresh = reuse is None              # (the arrival step of a shared observation has compared the frames)
+            if fresh:
+                reuse = client.vision.matches(images)
             kw = {} if chat is None else dict(text=chat["text"], reply="think" if chat["thinking"] else "direct")
-            route = m.observe(images, state, prompt=client.prompt if m.opening else None, timing=tm,
+            route = m.observe(model_frames(images), state, prompt=client.prompt if m.opening else None, timing=tm,
                               reuse_vision=reuse, other_cameras=True, **kw)
-            if not reuse:
+            if fresh and not reuse:
                 client.vision.keep(images)
         if prefill is not None:                # an authored assistant turn: appended, nothing decoded
             m.append_assistant(prefill)
@@ -253,7 +365,10 @@ class OraProvider:
         client.turns += 1
         if L.is_action(route):
             emit("route", action=True, token=route)
-            used, resident, t_base = m.sampling_state(), int(m.preserved_len), m.t_base
+            if bound:
+                used, resident, t_base = m.sampling_state(), int(m.preserved_len), m.t_base
+            else:
+                used, resident, t_base = info["sampling"], info["preserved_len"], info["t_base"]
             t_obs = time.perf_counter()
             res = yield fleet.unit("act" if own_k is None else "act_own")   # (another top-k: its own, eager slots)
             t_act = time.perf_counter()
@@ -268,7 +383,7 @@ class OraProvider:
                           route_ms=tm["route_ms"], action_ms=tm["action_ms"], decode_ms=tm["fsq_ms"],
                           graph_ms=tm["vision_ms"] + tm["prefill_ms"] + tm["route_ms"] + tm["action_ms"],
                           queued_ms=(t_act - t_obs) * 1e3, shared=float(shared), vision_reused=float(reuse),
-                          total_ms=total)
+                          observed_with=float(tm.get("shared_obs", 1.0)), total_ms=total)
             emit("action", tokens=tuple(r.tokens), actions=r.actions, timing=timing)    # out before anything waits
             if res is None:
                 fleet.answered()               # (the stage goes on: the reads below wait for its last rows)
@@ -282,16 +397,28 @@ class OraProvider:
             client.chat_active = False         # an action turn ends an operator chat
             if res is not None:                # the tail rows: idle work of this turn, before the session's next one
                 emit("answered")
-                yield fleet.unit("tail", IDLE)
-                m.act_finish()
+                # with shared observations (their preparation captured each session's tail graph): on the session's
+                # own buffers, nothing is bound. Else on the bound session, as the program's cards were measured
+                parked = session is not None and bool(self.obs_sizes) and hasattr(m, "act_finish_parked")
+                done = yield fleet.unit("tail", IDLE, bound=not parked)
+                if done is None:               # (else it ran with other robots' tails, in one pass: nothing is left
+                    if parked:                 # to do here, and no session is bound for it)
+                        m.act_finish_parked(session)
+                        m.wait()               # (the stage's time is then the tail's: what the scheduler plans with)
+                    else:
+                        m.act_finish()
             return "action"
         if route == L.done:
             emit("route", action=False, token=route)
             emit("done", token=route)
+            if not bound:
+                yield fleet.unit("think_begin", TEXT)
             m.finish_done()
             return "done"
         emit("route", action=False, token=route)
         show, rounds = TextDisplay(L), 0
+        if not bound:                          # a text turn after a shared observation: on its own session from here
+            yield fleet.unit("think_begin", TEXT)
 
         def said(new):
             piece = show.feed(new)

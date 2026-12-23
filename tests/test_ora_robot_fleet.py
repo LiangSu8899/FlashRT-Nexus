@@ -5,6 +5,7 @@ import enum
 import importlib.util
 import sys
 import threading
+import time
 import types
 import unittest
 from dataclasses import dataclass
@@ -528,6 +529,28 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(i, len(order) - 2)                  # some of a's rounds came after b's request
         self.assertEqual(sum(1 for x in order if x == ("a", "round")), 3)
 
+    async def test_tail_stays_on_the_bound_session_without_shared_observations(self):
+        """A program that can run a tail on parked state is asked to only where observations are shared too (their
+        preparation is what captured the tail graphs)."""
+        a, b = await self.start(lambda s: "action", speculate=False)
+        self.m.act_finish_parked = lambda s: self.fail("the parked tail, on a server that does not share observations")
+        await self.infer(a, obs(1))
+        await self.infer(b, obs(2))
+        self.b.sched.expect("third", self.b.sched.clock() + 60)
+        n = len(self.m.log)
+        self.m.gate = threading.Event()
+        ta = asyncio.create_task(self.infer(a, obs(3)))
+        await asyncio.sleep(0.02)
+        tb = asyncio.create_task(self.infer(b, obs(4)))
+        await asyncio.sleep(0.02)
+        self.m.gate.set()
+        await asyncio.gather(ta, tb)
+        await self.idle()
+        log = self.m.log[n:]
+        self.assertEqual(log[2][:2], ("batch", ("a", "b")))
+        self.assertEqual(sorted(log[3:]), [("a", "tail"), ("b", "tail")])
+        self.assertEqual(self.b.fleet.shared.get("observe"), None)
+
     async def test_action_turns_waiting_together_share_one_batch(self):
         a, b = await self.start(lambda s: "action", speculate=False)
         await self.infer(a, obs(1))
@@ -704,9 +727,336 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         await self.b.open_session(SimpleNamespace(prompt="t", seed=1))
 
 
+class SharingModel(FakeModel):
+    """A model whose steady observations can run for several sessions at once (OraRtx.observe_batch)."""
+    observe_batch_exact = True
+    text_T, text_k = 0.0, 10
+
+    def __init__(self, route):
+        super().__init__(route)
+        self.prep = SimpleNamespace(frames=[np.zeros(1)])
+
+    def observe_batch_ok(self, n):
+        return 2 <= n <= 4
+
+    def act_finish_parked(self, s):
+        assert self.active is not s
+        s["tail"] = True
+        self.log.append((s["name"], "tail"))
+
+    tail_batch_exact = False                                 # (TailSharingModel: the tails in one pass too)
+
+    def tail_batch_ok(self, n):
+        return 2 <= n <= 4
+
+    def act_finish_batch(self, sessions):
+        assert all(self.active is not s for s in sessions)
+        for s in sessions:
+            s["tail"] = True
+        self.log.append(("tail batch", tuple(sorted(s["name"] for s in sessions))))
+
+    def wait(self):
+        pass
+
+    def observe_batch(self, sessions, images, states, timing=None, reuse=None, info=None):
+        timing.update(vision_ms=0, prefill_ms=0, route_ms=0)
+        self.active = None
+        self.log.append(("observe batch", tuple(s["name"] for s in sessions), tuple(int(im[0][0]) for im in images),
+                         tuple(reuse)))
+        out = []
+        for s in sessions:
+            s["observed"] += 1
+            out.append(self.route(s))
+            info.append(dict(sampling=(0.05, 0), preserved_len=s["observed"], turn_rows=1, t_base=0.05))
+        return out
+
+
+class SharedObservationTest(unittest.IsolatedAsyncioTestCase):
+    """Steady observations that wait together run in one call of the model (provider stage "observe", shared);
+    alone, on an episode's first turn or with their own sampling they are ordinary turns."""
+    infer, kinds, idle = staticmethod(FleetTest.infer), staticmethod(FleetTest.kinds), FleetTest.idle
+
+    model_class = None
+
+    async def start(self, route, names="abc", **kw):
+        self.m = (self.model_class or SharingModel)(route)
+        kw.setdefault("phase_hold_ms", 0)
+        kw.setdefault("budget_ms", 5000)                     # (deadlines play no part in these tests)
+        self.b = fleet.OraFleetBackend(self.m, robots=len(names), log_text=False, speculate=False, **kw)
+        self.addCleanup(self.b.sched.stop)
+        self.b.sched.expect("another", self.b.sched.clock() + 600)   # a loaded server: turns share when they can
+        self.b.sched.policy.share_first = "always"           # (nor does the worker's load: DeadlinePolicy)
+        out = []
+        for name in names:
+            s = await self.b.open_session(SimpleNamespace(prompt="task", seed=1))
+            s.slot["name"] = name
+            out.append(s)
+        return out
+
+    async def together(self, block, others, first=10):
+        """others' requests queued while the worker is held in block's (first-turn) observe()."""
+        self.m.gate = threading.Event()
+        tb = asyncio.create_task(self.infer(block, obs(99)))
+        await asyncio.sleep(0.02)
+        tasks = []
+        for i, s in enumerate(others):
+            tasks.append(asyncio.create_task(self.infer(s, obs(first + i))))
+            await asyncio.sleep(0.01)
+        self.m.gate.set()
+        out = await asyncio.gather(*tasks)
+        await tb
+        await self.idle()
+        return out
+
+    async def test_the_stage_is_declared_shared(self):
+        await self.start(lambda s: "action")
+        self.assertEqual(self.b.fleet.shared["observe"], (2, 3, 4))
+        self.assertEqual(self.b.sched.join_from["observe"], "arrive")
+        self.assertEqual(self.b.sched.join_from["act"], "observe")
+
+    async def test_steady_observations_that_wait_together_run_as_one(self):
+        a, b, c = await self.start(lambda s: "action")
+        await self.infer(a, obs(1))                          # first turns: each alone, with its task prompt
+        await self.infer(b, obs(2))
+        n = len(self.m.log)
+        ea, eb = await self.together(c, (a, b))
+        log = [x for x in self.m.log[n:] if x[0] != "c"]
+        self.assertEqual(log[0], ("observe batch", ("a", "b"), (10, 11), (False, False)))
+        self.assertEqual(log[1][0], "batch")                 # ... and their action turns share theirs (with the
+        self.assertLessEqual({"a", "b"}, set(log[1][1]))     # robot that held the worker, if it is there by then)
+        self.assertLessEqual({("a", "tail"), ("b", "tail")}, set(log[2:]))
+        self.assertFalse([x for x in log if x[1] == "observe"])
+        self.assertEqual(self.kinds(ea), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
+        self.assertEqual((ea[1].kw["actions"], eb[1].kw["actions"]), (["a"], ["b"]))
+        self.assertEqual(ea[1].kw["timing"]["observed_with"], 2.0)
+        self.assertGreaterEqual(ea[1].kw["timing"]["shared"], 2.0)
+        self.assertEqual((a.slot["observed"], b.slot["observed"], a.slot["acted"], b.slot["acted"]), (2, 2, 2, 2))
+        self.assertEqual(self.b.sched.measured.get("observex2"), 1)
+
+    async def test_tails_of_a_shared_action_turn_run_as_one(self):
+        """Where the program says the tails of several robots in one pass leave each robot its own state, they are
+        a shared stage too: one call after the shared action turn."""
+        self.model_class = type("TailSharingModel", (SharingModel,), {"tail_batch_exact": True})
+        a, b, c = await self.start(lambda s: "action")
+        self.assertEqual(self.b.fleet.shared["tail"], (2, 3, 4))
+        await self.infer(a, obs(1))
+        await self.infer(b, obs(2))
+        n = len(self.m.log)
+        await self.together(c, (a, b))
+        log = [x for x in self.m.log[n:] if x[0] != "c"]
+        tails = [x for x in log if x[0] == "tail batch"]
+        self.assertEqual(len(tails), 1)
+        self.assertLessEqual({"a", "b"}, set(tails[0][1]))
+        self.assertFalse([x for x in log if x[1:] == ("tail",) and x[0] in "ab"])
+        self.assertTrue(a.slot["tail"] and b.slot["tail"])
+        await self.infer(a, obs(20))                         # ... and the robots go on
+        self.assertEqual(self.b.sched.measured.get("tailx2", 0) + self.b.sched.measured.get("tailx3", 0), 1)
+
+    async def test_a_steady_observation_alone_is_an_ordinary_turn(self):
+        a, b, c = await self.start(lambda s: "action")
+        await self.infer(a, obs(1))
+        n = len(self.m.log)
+        e = await self.infer(a, obs(2))
+        self.assertEqual(self.m.log[n:n + 2], [("a", "observe", 2), ("a", "act")])
+        self.assertEqual(e[1].kw["timing"]["observed_with"], 1.0)
+        await self.infer(a, obs(2))                          # the same frames again: the tower output is reused
+        self.assertEqual(a.client.vision.hits, 1)
+
+    async def test_first_turns_and_requests_with_their_own_sampling_go_alone(self):
+        a, b, c = await self.start(lambda s: "action")
+        await self.infer(a, obs(1))
+        n = len(self.m.log)
+        self.m.gate = threading.Event()
+        tc = asyncio.create_task(self.infer(c, obs(99)))
+        await asyncio.sleep(0.02)
+        ta = asyncio.create_task(self.infer(a, obs(3, action_temperature=0.3)))   # its own action temperature
+        await asyncio.sleep(0.01)
+        tb = asyncio.create_task(self.infer(b, obs(4)))                           # b's first turn
+        await asyncio.sleep(0.01)
+        self.m.gate.set()
+        await asyncio.gather(ta, tb, tc)
+        await self.idle()
+        log = self.m.log[n:]
+        self.assertFalse([x for x in log if x[0] == "observe batch"])
+        self.assertIn(("a", "observe", 3), log)
+        self.assertIn(("b", "observe", 4), log)
+        e = await self.infer(a, obs(5))                      # ... and later requests of that episode too
+        self.assertEqual(self.m.log[-2][:2], ("a", "observe"))
+
+    async def test_a_text_route_goes_on_on_its_own_session(self):
+        a, b, c = await self.start(lambda s: "text" if (s["name"], s["observed"]) == ("b", 2) else "action")
+        await self.infer(a, obs(1))
+        await self.infer(b, obs(2))
+        n = len(self.m.log)
+        ea, eb = await self.together(c, (a, b))
+        log = [x for x in self.m.log[n:] if x[0] != "c"]
+        self.assertEqual(log[0][:2], ("observe batch", ("a", "b")))
+        self.assertEqual(self.kinds(ea), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
+        self.assertEqual(self.kinds(eb), ["BackendRouteEvent"] + ["BackendTextDeltaEvent"] * 3)
+        self.assertEqual(eb[0].route, Route.TEXT)
+        self.assertEqual(sum(1 for x in log if x == ("b", "round")), 3)
+        self.assertEqual((a.slot["acted"], b.slot["acted"], b.slot["rounds"]), (2, 1, 3))
+
+    async def test_three_wait_together(self):
+        a, b, c, d = await self.start(lambda s: "action", names="abcd")
+        for s, v in ((a, 1), (b, 2), (c, 3)):
+            await self.infer(s, obs(v))
+        n = len(self.m.log)
+        out = await self.together(d, (a, b, c))
+        log = [x for x in self.m.log[n:] if x[0] != "d"]
+        self.assertEqual(log[0], ("observe batch", ("a", "b", "c"), (10, 11, 12), (False, False, False)))
+        self.assertEqual(log[1][0], "batch")
+        self.assertLessEqual({"a", "b", "c"}, set(log[1][1]))
+        self.assertEqual([e[1].kw["actions"] for e in out], [["a"], ["b"], ["c"]])
+
+
+class OwnStateModel(SharingModel):
+    """A model that checks, at every call, that the state it works on is the caller's and in the step the call
+    belongs to: a robot's frames carry its session's number, an action turn follows that session's observation, a
+    round belongs to a session inside a text turn, a tail to a session whose action turn went out."""
+    tail_batch_exact = True
+
+    def __init__(self, route):
+        super().__init__(route)
+        self.bad = []
+
+    def need(self, ok, *what):
+        if not ok:
+            self.bad.append(what)
+            raise AssertionError(what)
+
+    def observe(self, images, state, **kw):
+        s = self.active
+        self.need(s is not None and int(images[0][0]) // 1000 == s["no"], "observe on", s and s["name"], int(images[0][0]))
+        self.need(s.get("step", "idle") == "idle", "observe in step", s["name"], s.get("step"))
+        r = super().observe(images, state, **kw)
+        s["step"] = "act" if r == "action" else "text" if r == "text" else "idle"
+        time.sleep(0.0005)
+        return r
+
+    def observe_batch(self, sessions, images, states, timing=None, reuse=None, info=None):
+        for s, im in zip(sessions, images):
+            self.need(int(im[0][0]) // 1000 == s["no"], "shared observe on", s["name"], int(im[0][0]))
+            self.need(s.get("step", "idle") == "idle", "shared observe in step", s["name"], s.get("step"))
+        out = super().observe_batch(sessions, images, states, timing=timing, reuse=reuse, info=info)
+        for s, r in zip(sessions, out):
+            s["step"] = "act" if r == "action" else "text" if r == "text" else "idle"
+        time.sleep(0.0005)
+        return out
+
+    def act(self, timing, top_k=None):
+        s = self.active
+        self.need(s is not None and s.get("step") == "act", "act in step", s and s["name"], s and s.get("step"))
+        s["step"] = "idle"
+        return super().act(timing, top_k=top_k)
+
+    def act_batch(self, sessions, timing=None):
+        for s in sessions:
+            self.need(s.get("step") == "act", "shared act in step", s["name"], s.get("step"))
+            s["step"] = "tail"
+        time.sleep(0.0005)
+        return super().act_batch(sessions, timing=timing)
+
+    def act_finish_parked(self, s):
+        self.need(s.get("step") == "tail", "tail in step", s["name"], s.get("step"))
+        s["step"] = "idle"
+        super().act_finish_parked(s)
+
+    def act_finish_batch(self, sessions):
+        for s in sessions:
+            self.need(s.get("step") == "tail", "shared tail in step", s["name"], s.get("step"))
+            s["step"] = "idle"
+        time.sleep(0.0005)
+        super().act_finish_batch(sessions)
+
+    def think_begin(self, **options):
+        self.need(self.active is not None and self.active.get("step") == "text", "think_begin in step",
+                  self.active and self.active["name"], self.active and self.active.get("step"))
+        super().think_begin(**options)
+
+    def think_round(self):
+        s = self.active
+        self.need(s is not None and s.get("step") == "text", "round in step", s and s["name"], s and s.get("step"))
+        time.sleep(0.0003)
+        return super().think_round()
+
+    def think_end(self, timing):
+        s = self.active
+        self.need(s is not None and s.get("step") == "text", "think_end in step", s and s["name"], s and s.get("step"))
+        s["step"] = "idle"
+        return super().think_end(timing)
+
+
+class OwnStateTest(unittest.IsolatedAsyncioTestCase):
+    """Many robots, turns of every kind interleaved by the real scheduler: every model call works on the state of
+    the robot it was made for."""
+
+    async def test_every_call_works_on_its_own_session(self):
+        import random
+        for seed in range(6):
+            rng = random.Random(seed)
+            m = OwnStateModel(lambda s: "text" if (s["observed"] == 1 or s["flip"].random() < 0.08) else "action")
+            b = fleet.OraFleetBackend(m, robots=7, log_text=False, speculate=bool(seed % 2), phase_hold_ms=0,
+                                      budget_ms=5000)
+            self.addCleanup(b.sched.stop)
+            b.sched.policy.share_first = ("always", "loaded", "needed")[seed % 3]
+            robots = []
+            for i in range(7):
+                r = await b.open_session(SimpleNamespace(prompt="task", seed=i))
+                r.slot.update(name=f"r{i}", no=i, flip=random.Random(100 * seed + i))
+                robots.append(r)
+
+            async def run(i, r):
+                got = []
+                await asyncio.sleep(0.002 * i)
+                for k in range(40):
+                    ev = [e async for e in r.infer(obs(1000 * i + k))]
+                    got.append(ev)
+                    for e in ev:
+                        if e.kind == "BackendActionResult":
+                            assert e.kw["actions"] == [f"r{i}"], (seed, i, k, e.kw["actions"])
+                    await asyncio.sleep(rng.random() * 0.003)
+                return got
+            out = await asyncio.gather(*(run(i, r) for i, r in enumerate(robots)), return_exceptions=True)
+            self.assertEqual(m.bad[:3], [], seed)
+            self.assertEqual([repr(x)[:200] for x in out if isinstance(x, BaseException)][:2], [], seed)
+            b.sched.stop()
+
+
+class SharedObservationsByProgram(unittest.TestCase):
+    """targets.shared_observations: `auto` shares only where the program class says a shared observation is a solo
+    turn's bits; everywhere else the server is the one it was (same model, same stages)."""
+
+    def test_auto_follows_the_class_and_on_the_program(self):
+        spec = importlib.util.spec_from_file_location("targets_shared", ROOT / "examples" / "ora_robot" / "targets.py")
+        targets = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = targets                  # (dataclasses look the module up while it is executed)
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(targets)
+
+        class Exact:                                       # the B200 program
+            observe_batch_exact = True
+
+            def observe_batch(self):
+                pass
+
+        class ByBuild:                                     # the shared program: what its options give
+            observe_batch_exact = property(lambda self: True)
+
+            def observe_batch(self):
+                pass
+
+        class Without:
+            pass
+        ask = targets.shared_observations
+        self.assertEqual([ask("auto", p) for p in (Exact, ByBuild, Without)], [True, False, False])
+        self.assertEqual([ask("on", p) for p in (Exact, ByBuild, Without)], [True, True, False])
+        self.assertEqual([ask("off", p) for p in (Exact, ByBuild, Without)], [False, False, False])
+
+
 class ProgramByCard(unittest.TestCase):
     """provider.ora_model: the FlashRT program follows the card's architecture exactly (the hybrid libraries are
-    built for sm_120a, sm_110a, sm_90a and sm_80, not for their neighbours)."""
+    built for sm_120a, sm_110a, sm_100a, sm_90a and sm_80, not for their neighbours)."""
 
     def model(self, cap):
         spec = importlib.util.spec_from_file_location("provider_by_card", ROOT / "examples" / "ora_robot" / "provider.py")
@@ -724,19 +1074,23 @@ class ProgramByCard(unittest.TestCase):
         sm90.OraRtxSm90 = lambda *a, **k: "OraRtxSm90"
         sm110 = types.ModuleType("flash_rt.models.ora.pipeline_thor")
         sm110.OraThor = lambda *a, **k: "OraThor"
+        sm100 = types.ModuleType("flash_rt.models.ora.pipeline_sm100")
+        sm100.OraSm100 = lambda *a, **k: "OraSm100"
         mods = {"torch": torch, "flash_rt": Mock(), "flash_rt.models": Mock(), "flash_rt.models.ora": Mock(),
-                sm120.__name__: sm120, sm80.__name__: sm80, sm90.__name__: sm90, sm110.__name__: sm110}
+                sm120.__name__: sm120, sm80.__name__: sm80, sm90.__name__: sm90, sm110.__name__: sm110,
+                sm100.__name__: sm100}
         with patch.dict(sys.modules, mods):
             return mod.ora_model("policy", "drafter")
 
     def test_each_architecture_gets_its_program(self):
         self.assertEqual(self.model((12, 0)), "OraRtx")
         self.assertEqual(self.model((11, 0)), "OraThor")
+        self.assertEqual(self.model((10, 0)), "OraSm100")
         self.assertEqual(self.model((9, 0)), "OraRtxSm90")
         self.assertEqual(self.model((8, 0)), "OraRtxSm80")
 
     def test_other_architectures_are_refused(self):
-        for cap in ((12, 1), (10, 0), (8, 6), (8, 9), (7, 5)):
+        for cap in ((12, 1), (10, 3), (8, 6), (8, 9), (7, 5)):
             with self.assertRaisesRegex(RuntimeError, f"no FlashRT Ora program for SM {cap[0]}.{cap[1]}"):
                 self.model(cap)
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import hashlib
 import json
 import os
@@ -33,15 +34,17 @@ from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
 if __package__:
     from .fleet import OraFleetBackend  # noqa: E402
     from .media import LazyHost  # noqa: E402
-    from .provider import ora_model  # noqa: E402
+    from .provider import DeviceFrame, ora_model  # noqa: E402
     from .session import OraFlashRtBackend  # noqa: E402
+    from .targets import program_class, shared_observations  # noqa: E402
 else:   # run as a file
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # flashrt_nexus
     from fleet import OraFleetBackend  # noqa: E402
     from media import LazyHost  # noqa: E402
-    from provider import ora_model  # noqa: E402
+    from provider import DeviceFrame, ora_model  # noqa: E402
     from session import OraFlashRtBackend  # noqa: E402
+    from targets import program_class, shared_observations  # noqa: E402
 
 EMBODIMENT = "xdof_bimanual_chunk_rel_eef_rot6d_measured_anchor"
 
@@ -87,6 +90,99 @@ class _ParallelJpegServer(StreamingInferenceServer):
             self._decoded.clear()
 
 
+class _DeviceJpegServer(StreamingInferenceServer):
+    """The official server with the cameras' JPEGs decoded on the GPU and left there: the model reads the frames
+    without a host copy. Each image's header is checked by the official rule first (JPEG, RGB, the contract's size),
+    then the pixels are decoded on the device.
+
+    exact (the default): FlashRT's decoder, whose pixels are libjpeg's -- the official decoder's -- bit for bit
+    (flash_rt.hardware.blackwell.jpeg_rgb); an image it does not take (not a plain baseline JPEG) goes to the official
+    decoder, which decodes it or raises its own error.
+    not exact: nvJPEG through torchvision, one batch per observation. Its chroma upsampling and IDCT are not
+    libjpeg's: the pixels differ from the official decoder's (README, --jpeg)."""
+
+    def __init__(self, *args, exact: bool = True, **kwargs):
+        import ora.inference.streaming.server as srv
+
+        super().__init__(*args, **kwargs)
+        self._decoded = {}
+        self._exact = exact
+        self._lock = threading.Lock()
+        self._stream = torch.cuda.Stream()
+        if exact:
+            from flash_rt.hardware.blackwell import jpeg_rgb
+            shapes = self.config.camera_shapes
+            self._jpeg = jpeg_rgb.JpegRgb(images=min(4, max(1, len(shapes))),
+                                          max_pixels=max(1 << 20, max(h * w for h, w, _ in shapes)))
+        decoded, decode = self._decoded, srv.decode_jpeg_rgb
+
+        def lookup(payload, shape):
+            hit = decoded.pop(id(payload), None)
+            if hit is None or hit[0] is not payload or hit[1] != shape:
+                return decode(payload, shape)
+            if isinstance(hit[2], BaseException):
+                raise hit[2]
+            return hit[2]
+
+        srv.decode_jpeg_rgb = lookup
+
+    @staticmethod
+    def _header(payload, shape):
+        """The official decoder's checks before it allocates pixels (ora.robot.protocol.decode_jpeg_rgb)."""
+        from io import BytesIO
+
+        from PIL import Image
+
+        from ora.robot.protocol import ProtocolError
+        try:
+            with Image.open(BytesIO(payload), formats=("JPEG",)) as image:
+                if image.mode != "RGB" or (image.height, image.width, 3) != tuple(shape):
+                    raise ProtocolError(f"JPEG camera dimensions or mode differ from expected {shape} RGB")
+        except (OSError, Image.DecompressionBombError) as exc:
+            raise ProtocolError("Invalid observation JPEG") from exc
+
+    def _frames(self, payloads):
+        """Device frames [H, W, 3] uint8 of the payloads; None where the official decoder is to decode."""
+        if self._exact:
+            out, n = [], self._jpeg.n
+            for i in range(0, len(payloads), n):
+                out += self._jpeg.decode([bytes(p) for p in payloads[i:i + n]])
+            return out
+        from torchvision.io import ImageReadMode, decode_jpeg
+        try:
+            with torch.cuda.stream(self._stream):
+                data = [torch.frombuffer(bytearray(p), dtype=torch.uint8) for p in payloads]
+                frames = [t.permute(1, 2, 0).contiguous()
+                          for t in decode_jpeg(data, device="cuda", mode=ImageReadMode.RGB)]
+            self._stream.synchronize()
+            return frames
+        except RuntimeError:                     # nvJPEG refused one: the official decoder takes these images
+            return [None] * len(payloads)
+
+    def _observation_from_message(self, message, camera_shapes=None):
+        if message.get("image_encoding") == "jpeg":
+            images = tuple(message.get("images") or ())
+            shapes = self.config.camera_shapes if camera_shapes is None else camera_shapes
+            if len(images) == len(shapes) and sum(h * w * c for h, w, c in shapes) <= self.config.max_message_size:
+                ok = []
+                for im, sh in zip(images, shapes):
+                    try:
+                        self._header(im, sh)
+                        ok.append((im, sh))
+                    except BaseException as e:   # raised where the official parser decodes this image
+                        self._decoded[id(im)] = (im, sh, e)
+                if ok:
+                    with self._lock:
+                        frames = self._frames([im for im, _ in ok])
+                    for (im, sh), t in zip(ok, frames):
+                        if t is not None and tuple(t.shape) == tuple(sh):
+                            self._decoded[id(im)] = (im, sh, DeviceFrame(t, bytes(im)))
+        try:
+            return super()._observation_from_message(message, camera_shapes)
+        finally:
+            self._decoded.clear()
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -115,9 +211,17 @@ def main():
     ap.add_argument("--no-graphs", action="store_true")
     ap.add_argument("--no-speculate", action="store_true", help="no speculative turn for the re-sent frame")
     ap.add_argument("--serial-jpeg", action="store_true", help="decode the cameras' JPEGs one after another")
+    ap.add_argument("--jpeg", choices=("device", "nvjpeg", "host"), default=None,
+                    help="where the cameras' JPEGs are decoded. device (the default where the card's FlashRT library "
+                         "has the decoder): on the GPU with libjpeg's pixels, the official decoder's bit for bit; "
+                         "nvjpeg: nvJPEG on the GPU (pixels differ from the official decoder's); host: the official "
+                         "decoder, the cameras concurrently")
     ap.add_argument("--robots", type=int, default=1, help="concurrent episodes; > 1 (or --fleet): stage scheduler")
     ap.add_argument("--fleet", action="store_true", help="the fleet backend also for one robot")
     ap.add_argument("--no-batch", action="store_true", help="fleet: action turns never share their weight passes")
+    ap.add_argument("--batch-observe", choices=("auto", "on", "off"), default="auto",
+                    help="fleet: steady observations of robots that wait together run in shared weight passes "
+                         "(auto: where the card's program gives each robot the bits of its own turn)")
     ap.add_argument("--budget-ms", type=float, default=100.0, help="an action chunk is due this long after its request")
     ap.add_argument("--phase-hold-ms", type=float, default=60.0,
                     help="a chunk without a deadline may be held this long to place the robot's phase (0: never)")
@@ -135,8 +239,17 @@ def main():
         keys.append(k)
         shapes.append((h, w, 3))
     t0 = time.perf_counter()
+    more, share_obs = {}, False
+    if a.robots > 1 and not a.no_batch and a.batch_observe != "off":
+        from flash_rt.models.ora.layout import OraLayout
+        program = program_class(torch.cuda.get_device_capability(0))
+        share_obs = shared_observations(a.batch_observe, program)
+        if share_obs:
+            # room in the prefill buffers for the observations of up to four robots (OraRtx.observe_batch); on a
+            # card that does not share them the model is the one a single robot gets
+            more["max_turn_rows"] = min(a.robots, 4) * program.turn_rows_for(OraLayout(a.policy), [s[:2] for s in shapes])
     model = ora_model(a.policy, a.drafter, camera_shapes=[s[:2] for s in shapes], max_seq=a.max_context_tokens,
-                      action_temperature=a.action_temperature, action_top_k=a.action_top_k)
+                      action_temperature=a.action_temperature, action_top_k=a.action_top_k, **more)
     if tuple(keys) != model.L.CAMERAS:
         raise ValueError(f"cameras must be {model.L.CAMERAS} in this order")
     model.set_text_sampling(a.text_temperature, a.text_top_k)       # an observation's own options override these
@@ -147,7 +260,8 @@ def main():
     # the checkpoint's own adapter for chats with media and authored plans, built when the first one comes
     host = LazyHost(a.policy, keys, a.embodiment_id)
     backend = (OraFleetBackend(model, robots=a.robots, budget_ms=a.budget_ms, phase_hold_ms=a.phase_hold_ms,
-                               speculate=not a.no_speculate, batch=not a.no_batch, host=host) if fleet
+                               speculate=not a.no_speculate, batch=not a.no_batch, batch_observe=share_obs,
+                               host=host) if fleet
                else OraFlashRtBackend(model, speculate=not a.no_speculate, host=host))
 
     def adapter():   # the checkpoint's adapter (media chats, authored plans), loaded while the model warms up
@@ -169,7 +283,17 @@ def main():
                               norm_stats=norm_stats, turns=a.startup_warmup_turns,
                               prompt=a.startup_warmup_prompt or DEFAULT_WARMUP_PROMPT)
 
-    server = (StreamingInferenceServer if a.serial_jpeg else _ParallelJpegServer)(
+    jpeg = a.jpeg
+    if jpeg is None:
+        from flash_rt.hardware.blackwell import jpeg_rgb
+        jpeg = "device" if jpeg_rgb.available() else "host"
+    if a.serial_jpeg:
+        make_server = StreamingInferenceServer
+    elif jpeg == "host":
+        make_server = _ParallelJpegServer
+    else:
+        make_server = functools.partial(_DeviceJpegServer, exact=jpeg == "device")
+    server = make_server(
         backend,
         StreamingServerCfg(
             checkpoint_sha256=_sha256(a.policy / "model.safetensors"),
