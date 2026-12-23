@@ -704,6 +704,157 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         await self.b.open_session(SimpleNamespace(prompt="t", seed=1))
 
 
+class SharingModel(FakeModel):
+    """A model whose steady observations can run for several sessions at once (OraRtx.observe_batch)."""
+    observe_batch_exact = True
+    text_T, text_k = 0.0, 10
+
+    def __init__(self, route):
+        super().__init__(route)
+        self.prep = SimpleNamespace(frames=[np.zeros(1)])
+
+    def observe_batch_ok(self, n):
+        return 2 <= n <= 4
+
+    def act_finish_parked(self, s):
+        assert self.active is not s
+        s["tail"] = True
+        self.log.append((s["name"], "tail"))
+
+    def wait(self):
+        pass
+
+    def observe_batch(self, sessions, images, states, timing=None, reuse=None, info=None):
+        timing.update(vision_ms=0, prefill_ms=0, route_ms=0)
+        self.active = None
+        self.log.append(("observe batch", tuple(s["name"] for s in sessions), tuple(int(im[0][0]) for im in images),
+                         tuple(reuse)))
+        out = []
+        for s in sessions:
+            s["observed"] += 1
+            out.append(self.route(s))
+            info.append(dict(sampling=(0.05, 0), preserved_len=s["observed"], turn_rows=1, t_base=0.05))
+        return out
+
+
+class SharedObservationTest(unittest.IsolatedAsyncioTestCase):
+    """Steady observations that wait together run in one call of the model (provider stage "observe", shared);
+    alone, on an episode's first turn or with their own sampling they are ordinary turns."""
+    infer, kinds, idle = staticmethod(FleetTest.infer), staticmethod(FleetTest.kinds), FleetTest.idle
+
+    async def start(self, route, names="abc", **kw):
+        self.m = SharingModel(route)
+        kw.setdefault("phase_hold_ms", 0)
+        kw.setdefault("budget_ms", 5000)                     # (deadlines play no part in these tests)
+        self.b = fleet.OraFleetBackend(self.m, robots=len(names), log_text=False, speculate=False, **kw)
+        self.addCleanup(self.b.sched.stop)
+        self.b.sched.expect("another", self.b.sched.clock() + 600)   # a loaded server: turns share when they can
+        self.b.sched.policy.share_first = "always"           # (nor does the worker's load: DeadlinePolicy)
+        out = []
+        for name in names:
+            s = await self.b.open_session(SimpleNamespace(prompt="task", seed=1))
+            s.slot["name"] = name
+            out.append(s)
+        return out
+
+    async def together(self, block, others, first=10):
+        """others' requests queued while the worker is held in block's (first-turn) observe()."""
+        self.m.gate = threading.Event()
+        tb = asyncio.create_task(self.infer(block, obs(99)))
+        await asyncio.sleep(0.02)
+        tasks = []
+        for i, s in enumerate(others):
+            tasks.append(asyncio.create_task(self.infer(s, obs(first + i))))
+            await asyncio.sleep(0.01)
+        self.m.gate.set()
+        out = await asyncio.gather(*tasks)
+        await tb
+        await self.idle()
+        return out
+
+    async def test_the_stage_is_declared_shared(self):
+        await self.start(lambda s: "action")
+        self.assertEqual(self.b.fleet.shared["observe"], (2, 3, 4))
+        self.assertEqual(self.b.sched.join_from["observe"], "arrive")
+        self.assertEqual(self.b.sched.join_from["act"], "observe")
+
+    async def test_steady_observations_that_wait_together_run_as_one(self):
+        a, b, c = await self.start(lambda s: "action")
+        await self.infer(a, obs(1))                          # first turns: each alone, with its task prompt
+        await self.infer(b, obs(2))
+        n = len(self.m.log)
+        ea, eb = await self.together(c, (a, b))
+        log = [x for x in self.m.log[n:] if x[0] != "c"]
+        self.assertEqual(log[0], ("observe batch", ("a", "b"), (10, 11), (False, False)))
+        self.assertEqual(log[1][0], "batch")                 # ... and their action turns share theirs (with the
+        self.assertLessEqual({"a", "b"}, set(log[1][1]))     # robot that held the worker, if it is there by then)
+        self.assertLessEqual({("a", "tail"), ("b", "tail")}, set(log[2:]))
+        self.assertFalse([x for x in log if x[1] == "observe"])
+        self.assertEqual(self.kinds(ea), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
+        self.assertEqual((ea[1].kw["actions"], eb[1].kw["actions"]), (["a"], ["b"]))
+        self.assertEqual(ea[1].kw["timing"]["observed_with"], 2.0)
+        self.assertGreaterEqual(ea[1].kw["timing"]["shared"], 2.0)
+        self.assertEqual((a.slot["observed"], b.slot["observed"], a.slot["acted"], b.slot["acted"]), (2, 2, 2, 2))
+        self.assertEqual(self.b.sched.measured.get("observex2"), 1)
+
+    async def test_a_steady_observation_alone_is_an_ordinary_turn(self):
+        a, b, c = await self.start(lambda s: "action")
+        await self.infer(a, obs(1))
+        n = len(self.m.log)
+        e = await self.infer(a, obs(2))
+        self.assertEqual(self.m.log[n:n + 2], [("a", "observe", 2), ("a", "act")])
+        self.assertEqual(e[1].kw["timing"]["observed_with"], 1.0)
+        await self.infer(a, obs(2))                          # the same frames again: the tower output is reused
+        self.assertEqual(a.client.vision.hits, 1)
+
+    async def test_first_turns_and_requests_with_their_own_sampling_go_alone(self):
+        a, b, c = await self.start(lambda s: "action")
+        await self.infer(a, obs(1))
+        n = len(self.m.log)
+        self.m.gate = threading.Event()
+        tc = asyncio.create_task(self.infer(c, obs(99)))
+        await asyncio.sleep(0.02)
+        ta = asyncio.create_task(self.infer(a, obs(3, action_temperature=0.3)))   # its own action temperature
+        await asyncio.sleep(0.01)
+        tb = asyncio.create_task(self.infer(b, obs(4)))                           # b's first turn
+        await asyncio.sleep(0.01)
+        self.m.gate.set()
+        await asyncio.gather(ta, tb, tc)
+        await self.idle()
+        log = self.m.log[n:]
+        self.assertFalse([x for x in log if x[0] == "observe batch"])
+        self.assertIn(("a", "observe", 3), log)
+        self.assertIn(("b", "observe", 4), log)
+        e = await self.infer(a, obs(5))                      # ... and later requests of that episode too
+        self.assertEqual(self.m.log[-2][:2], ("a", "observe"))
+
+    async def test_a_text_route_goes_on_on_its_own_session(self):
+        a, b, c = await self.start(lambda s: "text" if (s["name"], s["observed"]) == ("b", 2) else "action")
+        await self.infer(a, obs(1))
+        await self.infer(b, obs(2))
+        n = len(self.m.log)
+        ea, eb = await self.together(c, (a, b))
+        log = [x for x in self.m.log[n:] if x[0] != "c"]
+        self.assertEqual(log[0][:2], ("observe batch", ("a", "b")))
+        self.assertEqual(self.kinds(ea), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
+        self.assertEqual(self.kinds(eb), ["BackendRouteEvent"] + ["BackendTextDeltaEvent"] * 3)
+        self.assertEqual(eb[0].route, Route.TEXT)
+        self.assertEqual(sum(1 for x in log if x == ("b", "round")), 3)
+        self.assertEqual((a.slot["acted"], b.slot["acted"], b.slot["rounds"]), (2, 1, 3))
+
+    async def test_three_wait_together(self):
+        a, b, c, d = await self.start(lambda s: "action", names="abcd")
+        for s, v in ((a, 1), (b, 2), (c, 3)):
+            await self.infer(s, obs(v))
+        n = len(self.m.log)
+        out = await self.together(d, (a, b, c))
+        log = [x for x in self.m.log[n:] if x[0] != "d"]
+        self.assertEqual(log[0], ("observe batch", ("a", "b", "c"), (10, 11, 12), (False, False, False)))
+        self.assertEqual(log[1][0], "batch")
+        self.assertLessEqual({"a", "b", "c"}, set(log[1][1]))
+        self.assertEqual([e[1].kw["actions"] for e in out], [["a"], ["b"], ["c"]])
+
+
 class ProgramByCard(unittest.TestCase):
     """provider.ora_model: the FlashRT program follows the card's architecture exactly (the hybrid libraries are
     built for sm_120a, sm_110a, sm_100a, sm_90a and sm_80, not for their neighbours)."""

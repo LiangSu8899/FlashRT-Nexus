@@ -217,6 +217,9 @@ def main():
     ap.add_argument("--robots", type=int, default=1, help="concurrent episodes; > 1 (or --fleet): stage scheduler")
     ap.add_argument("--fleet", action="store_true", help="the fleet backend also for one robot")
     ap.add_argument("--no-batch", action="store_true", help="fleet: action turns never share their weight passes")
+    ap.add_argument("--batch-observe", choices=("auto", "on", "off"), default="auto",
+                    help="fleet: steady observations of robots that wait together run in shared weight passes "
+                         "(auto: where the card's program gives each robot the bits of its own turn)")
     ap.add_argument("--budget-ms", type=float, default=100.0, help="an action chunk is due this long after its request")
     ap.add_argument("--phase-hold-ms", type=float, default=60.0,
                     help="a chunk without a deadline may be held this long to place the robot's phase (0: never)")
@@ -234,8 +237,17 @@ def main():
         keys.append(k)
         shapes.append((h, w, 3))
     t0 = time.perf_counter()
+    more = {}
+    if a.robots > 1 and not a.no_batch and a.batch_observe != "off":
+        # room in the prefill buffers for the observations of up to four robots (OraRtx.observe_batch)
+        import torch
+        from flash_rt.models.ora.layout import OraLayout
+        from targets import program_class
+        program = program_class(torch.cuda.get_device_capability(0))
+        if hasattr(program, "observe_batch"):
+            more["max_turn_rows"] = min(a.robots, 4) * program.turn_rows_for(OraLayout(a.policy), [s[:2] for s in shapes])
     model = ora_model(a.policy, a.drafter, camera_shapes=[s[:2] for s in shapes], max_seq=a.max_context_tokens,
-                      action_temperature=a.action_temperature, action_top_k=a.action_top_k)
+                      action_temperature=a.action_temperature, action_top_k=a.action_top_k, **more)
     if tuple(keys) != model.L.CAMERAS:
         raise ValueError(f"cameras must be {model.L.CAMERAS} in this order")
     model.set_text_sampling(a.text_temperature, a.text_top_k)       # an observation's own options override these
@@ -245,8 +257,10 @@ def main():
     fleet = a.fleet or a.robots > 1
     # the checkpoint's own adapter for chats with media and authored plans, built when the first one comes
     host = LazyHost(a.policy, keys, a.embodiment_id)
+    share_obs = a.batch_observe == "on" or (a.batch_observe == "auto" and getattr(model, "observe_batch_exact", False))
     backend = (OraFleetBackend(model, robots=a.robots, budget_ms=a.budget_ms, phase_hold_ms=a.phase_hold_ms,
-                               speculate=not a.no_speculate, batch=not a.no_batch, host=host) if fleet
+                               speculate=not a.no_speculate, batch=not a.no_batch, batch_observe=share_obs,
+                               host=host) if fleet
                else OraFlashRtBackend(model, speculate=not a.no_speculate, host=host))
 
     def adapter():   # the checkpoint's adapter (media chats, authored plans), loaded while the model warms up
