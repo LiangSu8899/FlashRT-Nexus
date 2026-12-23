@@ -706,7 +706,7 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
 
 class ProgramByCard(unittest.TestCase):
     """provider.ora_model: the FlashRT program follows the card's architecture exactly (the hybrid libraries are
-    built for sm_120a, sm_110a, sm_90a and sm_80, not for their neighbours)."""
+    built for sm_120a, sm_110a, sm_100a, sm_90a and sm_80, not for their neighbours)."""
 
     def model(self, cap):
         spec = importlib.util.spec_from_file_location("provider_by_card", ROOT / "examples" / "ora_robot" / "provider.py")
@@ -724,19 +724,23 @@ class ProgramByCard(unittest.TestCase):
         sm90.OraRtxSm90 = lambda *a, **k: "OraRtxSm90"
         sm110 = types.ModuleType("flash_rt.models.ora.pipeline_thor")
         sm110.OraThor = lambda *a, **k: "OraThor"
+        sm100 = types.ModuleType("flash_rt.models.ora.pipeline_sm100")
+        sm100.OraSm100 = lambda *a, **k: "OraSm100"
         mods = {"torch": torch, "flash_rt": Mock(), "flash_rt.models": Mock(), "flash_rt.models.ora": Mock(),
-                sm120.__name__: sm120, sm80.__name__: sm80, sm90.__name__: sm90, sm110.__name__: sm110}
+                sm120.__name__: sm120, sm80.__name__: sm80, sm90.__name__: sm90, sm110.__name__: sm110,
+                sm100.__name__: sm100}
         with patch.dict(sys.modules, mods):
             return mod.ora_model("policy", "drafter")
 
     def test_each_architecture_gets_its_program(self):
         self.assertEqual(self.model((12, 0)), "OraRtx")
         self.assertEqual(self.model((11, 0)), "OraThor")
+        self.assertEqual(self.model((10, 0)), "OraSm100")
         self.assertEqual(self.model((9, 0)), "OraRtxSm90")
         self.assertEqual(self.model((8, 0)), "OraRtxSm80")
 
     def test_other_architectures_are_refused(self):
-        for cap in ((12, 1), (10, 0), (8, 6), (8, 9), (7, 5)):
+        for cap in ((12, 1), (10, 3), (8, 6), (8, 9), (7, 5)):
             with self.assertRaisesRegex(RuntimeError, f"no FlashRT Ora program for SM {cap[0]}.{cap[1]}"):
                 self.model(cap)
 
