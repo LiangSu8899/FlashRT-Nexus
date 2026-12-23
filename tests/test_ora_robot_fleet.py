@@ -5,6 +5,7 @@ import enum
 import importlib.util
 import sys
 import threading
+import time
 import types
 import unittest
 from dataclasses import dataclass
@@ -907,6 +908,119 @@ class SharedObservationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(log[1][0], "batch")
         self.assertLessEqual({"a", "b", "c"}, set(log[1][1]))
         self.assertEqual([e[1].kw["actions"] for e in out], [["a"], ["b"], ["c"]])
+
+
+class OwnStateModel(SharingModel):
+    """A model that checks, at every call, that the state it works on is the caller's and in the step the call
+    belongs to: a robot's frames carry its session's number, an action turn follows that session's observation, a
+    round belongs to a session inside a text turn, a tail to a session whose action turn went out."""
+    tail_batch_exact = True
+
+    def __init__(self, route):
+        super().__init__(route)
+        self.bad = []
+
+    def need(self, ok, *what):
+        if not ok:
+            self.bad.append(what)
+            raise AssertionError(what)
+
+    def observe(self, images, state, **kw):
+        s = self.active
+        self.need(s is not None and int(images[0][0]) // 1000 == s["no"], "observe on", s and s["name"], int(images[0][0]))
+        self.need(s.get("step", "idle") == "idle", "observe in step", s["name"], s.get("step"))
+        r = super().observe(images, state, **kw)
+        s["step"] = "act" if r == "action" else "text" if r == "text" else "idle"
+        time.sleep(0.0005)
+        return r
+
+    def observe_batch(self, sessions, images, states, timing=None, reuse=None, info=None):
+        for s, im in zip(sessions, images):
+            self.need(int(im[0][0]) // 1000 == s["no"], "shared observe on", s["name"], int(im[0][0]))
+            self.need(s.get("step", "idle") == "idle", "shared observe in step", s["name"], s.get("step"))
+        out = super().observe_batch(sessions, images, states, timing=timing, reuse=reuse, info=info)
+        for s, r in zip(sessions, out):
+            s["step"] = "act" if r == "action" else "text" if r == "text" else "idle"
+        time.sleep(0.0005)
+        return out
+
+    def act(self, timing, top_k=None):
+        s = self.active
+        self.need(s is not None and s.get("step") == "act", "act in step", s and s["name"], s and s.get("step"))
+        s["step"] = "idle"
+        return super().act(timing, top_k=top_k)
+
+    def act_batch(self, sessions, timing=None):
+        for s in sessions:
+            self.need(s.get("step") == "act", "shared act in step", s["name"], s.get("step"))
+            s["step"] = "tail"
+        time.sleep(0.0005)
+        return super().act_batch(sessions, timing=timing)
+
+    def act_finish_parked(self, s):
+        self.need(s.get("step") == "tail", "tail in step", s["name"], s.get("step"))
+        s["step"] = "idle"
+        super().act_finish_parked(s)
+
+    def act_finish_batch(self, sessions):
+        for s in sessions:
+            self.need(s.get("step") == "tail", "shared tail in step", s["name"], s.get("step"))
+            s["step"] = "idle"
+        time.sleep(0.0005)
+        super().act_finish_batch(sessions)
+
+    def think_begin(self, **options):
+        self.need(self.active is not None and self.active.get("step") == "text", "think_begin in step",
+                  self.active and self.active["name"], self.active and self.active.get("step"))
+        super().think_begin(**options)
+
+    def think_round(self):
+        s = self.active
+        self.need(s is not None and s.get("step") == "text", "round in step", s and s["name"], s and s.get("step"))
+        time.sleep(0.0003)
+        return super().think_round()
+
+    def think_end(self, timing):
+        s = self.active
+        self.need(s is not None and s.get("step") == "text", "think_end in step", s and s["name"], s and s.get("step"))
+        s["step"] = "idle"
+        return super().think_end(timing)
+
+
+class OwnStateTest(unittest.IsolatedAsyncioTestCase):
+    """Many robots, turns of every kind interleaved by the real scheduler: every model call works on the state of
+    the robot it was made for."""
+
+    async def test_every_call_works_on_its_own_session(self):
+        import random
+        for seed in range(6):
+            rng = random.Random(seed)
+            m = OwnStateModel(lambda s: "text" if (s["observed"] == 1 or s["flip"].random() < 0.08) else "action")
+            b = fleet.OraFleetBackend(m, robots=7, log_text=False, speculate=bool(seed % 2), phase_hold_ms=0,
+                                      budget_ms=5000)
+            self.addCleanup(b.sched.stop)
+            b.sched.policy.share_first = ("always", "loaded", "needed")[seed % 3]
+            robots = []
+            for i in range(7):
+                r = await b.open_session(SimpleNamespace(prompt="task", seed=i))
+                r.slot.update(name=f"r{i}", no=i, flip=random.Random(100 * seed + i))
+                robots.append(r)
+
+            async def run(i, r):
+                got = []
+                await asyncio.sleep(0.002 * i)
+                for k in range(40):
+                    ev = [e async for e in r.infer(obs(1000 * i + k))]
+                    got.append(ev)
+                    for e in ev:
+                        if e.kind == "BackendActionResult":
+                            assert e.kw["actions"] == [f"r{i}"], (seed, i, k, e.kw["actions"])
+                    await asyncio.sleep(rng.random() * 0.003)
+                return got
+            out = await asyncio.gather(*(run(i, r) for i, r in enumerate(robots)), return_exceptions=True)
+            self.assertEqual(m.bad[:3], [], seed)
+            self.assertEqual([repr(x)[:200] for x in out if isinstance(x, BaseException)][:2], [], seed)
+            b.sched.stop()
 
 
 class SharedObservationsByProgram(unittest.TestCase):

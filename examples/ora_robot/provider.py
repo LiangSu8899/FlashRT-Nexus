@@ -399,14 +399,14 @@ class OraProvider:
                 emit("answered")
                 # with shared observations (their preparation captured each session's tail graph): on the session's
                 # own buffers, nothing is bound. Else on the bound session, as the program's cards were measured
-                if session is not None and self.obs_sizes and hasattr(m, "act_finish_parked"):
-                    done = yield fleet.unit("tail", IDLE, bound=False)
-                    if done is None:           # (not with other robots' tails)
+                parked = session is not None and bool(self.obs_sizes) and hasattr(m, "act_finish_parked")
+                done = yield fleet.unit("tail", IDLE, bound=not parked)
+                if done is None:               # (else it ran with other robots' tails, in one pass: nothing is left
+                    if parked:                 # to do here, and no session is bound for it)
                         m.act_finish_parked(session)
                         m.wait()               # (the stage's time is then the tail's: what the scheduler plans with)
-                else:
-                    yield fleet.unit("tail", IDLE)
-                    m.act_finish()
+                    else:
+                        m.act_finish()
             return "action"
         if route == L.done:
             emit("route", action=False, token=route)
