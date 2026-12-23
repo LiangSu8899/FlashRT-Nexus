@@ -254,9 +254,10 @@ side up 5/10 and 6/10. A reasoning turn's text takes 11 ms and 4.7 ms per verify
 episodes); the speculative re-sent turn was right for all 170 re-sent observations.
 
 Several robots on this card (`--robots N`, virtual robots on the station's clock; request to action p50 / p99 and
-the chunks answered within 100 ms): 4 robots 35.7 / 64.5 ms, 100 %; 6 robots 53.2 / 88.4 ms, 100 %; 7 robots
-70.5 / 126 ms, 88 % (with the `abc-sim` cameras 60.4 / 97.1 ms, 99.6 %). Steady observations of robots that wait
-together share their weight passes here, with the bits of each robot's own turn. The table, next to the numbers
+the chunks answered within 100 ms): 4 robots 35.7 / 64.5 ms, 100 %; 6 robots 51.8 / 79.7 ms, 100 %; 7 robots
+59.8 / 98.5 ms, 99.3 %; 8 robots 67.6 / 115 ms, 95.4 % (with the `abc-sim` cameras 8 robots 63.2 / 132 ms, 96.2 %,
+and 9 robots 66.6 / 118 ms, 95.3 %). Steady observations of robots that wait together, their action turns and the
+tails after them share their weight passes here, with the bits of each robot's own turn. The table, next to the numbers
 SGLang publishes for this card: [`docs/fleet_admission.md`](../../docs/fleet_admission.md).
 
 ### Jetson AGX Thor

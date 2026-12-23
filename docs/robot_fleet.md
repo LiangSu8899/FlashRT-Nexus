@@ -132,9 +132,11 @@ comes out on the reasoning route goes on on its own session. An episode's first 
 its own sampling options, and frames of other sizes than the server's cameras go alone. After a reasoning turn the client
 sends the same frame again: that turn is computed ahead as an `IDLE` turn under a capsule and cancelled (state and
 random stream restored) if another frame arrives. After a shared action turn each robot's tail rows run as an `IDLE`
-unit: on the bound session, or, on a server that shares observations, on the session's own buffers without binding
-it (FlashRT `act_finish_parked`). On a card where observations are not shared the model, its buffers and the stages
-of a request are the ones they were. Every episode has its own random stream, seeded from the client's episode seed. A
+unit: on the bound session, or, on a server that shares observations, without binding a session -- a shared unit
+too: the tails that wait together run in one pass (FlashRT `act_finish_batch`), one alone on its session's own
+buffers (`act_finish_parked`). A turn computed ahead runs its tail on its bound session as before; if that tail
+was run with other robots' tails meanwhile, it is not run again. On a card where observations are not shared the
+model, its buffers and the stages of a request are the ones they were. Every episode has its own random stream, seeded from the client's episode seed. A
 speculative turn that fails is rolled back. If the rollback itself fails, or the tail rows after a shared action
 turn fail, the episode state is unknown: that episode refuses requests until it is reset, and the other robots are
 served as before. A session whose opening reset fails or is cancelled gives its slot back once the worker is done
@@ -179,20 +181,28 @@ within 100 ms / within a period, `real` cameras and `abc-sim` cameras:
 
 | Robots | `real` | | `abc-sim` | |
 |---|---|---|---|---|
-| 6 | 53.2 / 81.1 / 88.4 ms | 100 % / 100 % | 48.3 / 79.1 / 87.6 ms | 99.7 % / 100 % |
-| 7 | 70.5 / 111 / 126 ms | 88 % / 100 % | 60.4 / 85.4 / 97.1 ms | 99.6 % / 100 % |
-| 8 | | | 88.6 / 130 / 146 ms | 67 % / 99.8 % |
+| 6 | 51.8 / 73.6 / 79.7 ms | 100 % / 100 % | 46.0 / 69.1 / 75.6 ms | 100 % / 100 % |
+| 7 | 59.8 / 87.9 / 98.5 ms | 99.3 % / 100 % | 48.3 / 72.1 / 77.8 ms | 100 % / 100 % |
+| 8 | 67.6 / 99.5 / 115 ms | 95.4 % / 100 % | 63.2 / 95.4 / 132 ms | 96.2 % / 99.7 % |
+| 9 | | | 66.6 / 99.4 / 118 ms | 95.3 % / 100 % |
+| 10 | | | 83.7 / 133 / 153 ms | 71.7 % / 99.6 % |
 
 Before observations were shared: 6 robots 58.7 / 99.4 / 148 ms (95 %) and 38.7 / 65.7 / 91.4 ms (99.8 %); 7 robots
 84.8 / 206 / 241 ms (60 %) and 69.6 / 185 / 213 ms (65 %); 8 robots (`abc-sim`) 80.7 / 227 / 245 ms (60 % / 71 %).
-The six-robot `abc-sim` median is 10 ms higher with them (a third of the observations run in pairs there: the first
-of a pair is ready later) and its p99 lower; with seven every figure is better, with eight the tail and the share
-answered in time (the median is 8 ms higher). What made seven fit is the rule
-for a busy worker: with every call narrowed to keep its most urgent turn on time, half of the observations still
-ran alone and the fleet stayed 40 ms behind; and a request queued behind its own session's tail was invisible to
-the stage it was about to reach. With sixteen robots 88 % of the observations run in fours and the server answers
-44 requests a second. Its start captures a graph per group of sessions: about a minute up to eight robots, four
-minutes with sixteen.
+With shared observations and each tail on its own, seven `real` robots were inside 100 ms in 88 % of the chunks and
+eight `abc-sim` ones in 67 %; the tails in one pass and the sessions' state kernels side by side (FlashRT
+`docs/ora_b200_sm100.md`: a robot's step in a group of four takes 15 ms of the worker instead of 19) are what
+eight and nine run on (a second run of eight `abc-sim` robots: 57.5 / 82.1 / 92.8 ms, 99.7 % / 100 %). The
+six-robot `abc-sim` median is 7 ms higher than without shared observations (a quarter of the observations run in
+pairs there: the first of a pair is ready later) and its p99 lower. What made seven fit is
+the rule for a busy worker: with every call narrowed to keep its most urgent turn on time, half of the
+observations still ran alone and the fleet stayed 40 ms behind; and a request queued behind its own session's tail
+was invisible to the stage it was about to reach. The two busy shares that switch the rule on and off are not
+sensitive: six `abc-sim` robots have a median of 46 ms with 0.9 / 0.75, 44 ms with 0.97 / 0.85 and 43 ms with
+0.9 / 0.6 (the p99 differs more between two runs of one setting, 76 and 98 ms, than between settings); with the
+first stage shared only for a deadline the same six are at 107 ms. With sixteen robots, past the card's capacity,
+86 % of the observations run in fours and the server answers 47 requests a second. The server's start captures a
+graph per group of sessions: 50 s with four robots, 80 s with ten, five minutes with sixteen.
 
 ## Correctness
 

@@ -79,26 +79,30 @@ chunks answered within 100 ms and within one period (166.7 ms):
 |---|---|---|---|
 | 1 | **33.5 / 37.4 ms**, 100 % / 100 % | **31.5 / 32.4 ms**, 100 % / 100 % | 47.2 / 48.0 ms |
 | 2 | **34.3 / 49.7 ms**, 100 % / 100 % | | |
-| 4 | **35.7 / 64.5 ms**, 100 % / 100 % | **32.7 / 56.9 ms**, 100 % / 100 % | 109.5 / 139.7 ms |
-| 6 | **53.2 / 88.4 ms**, 100 % / 100 % | **48.3 / 87.6 ms**, 99.7 % / 100 % | 141.4 / 201.4 ms, 78 % within a period; 127.1 / 155.2 ms, 100 %, with synchronized micro-batching |
-| 7 | **70.5 / 126 ms**, 88 % / 100 % | **60.4 / 97.1 ms**, 99.6 % / 100 % | |
-| 8 | | 88.6 / 146 ms, 67 % / 99.8 % | 157.3 ms, 69 % within a period (`abc-sim`) |
+| 4 | **35.7 / 64.5 ms**, 100 % / 100 % | **32.9 / 60.0 ms**, 100 % / 100 % | 109.5 / 139.7 ms |
+| 6 | **51.8 / 79.7 ms**, 100 % / 100 % | **46.0 / 75.6 ms**, 100 % / 100 % | 141.4 / 201.4 ms, 78 % within a period; 127.1 / 155.2 ms, 100 %, with synchronized micro-batching |
+| 7 | **59.8 / 98.5 ms**, 99.3 % / 100 % | **48.3 / 77.8 ms**, 100 % / 100 % | |
+| 8 | **67.6 / 115 ms**, 95.4 % / 100 % | **63.2 / 132 ms**, 96.2 % / 99.7 % | 157.3 ms, 69 % within a period (`abc-sim`) |
+| 9 | | 66.6 / 118 ms, 95.3 % / 100 % | |
+| 10 | | 83.7 / 153 ms, 71.7 % / 99.6 % | |
 
 The SGLang column is quoted from its cookbook page for Ora (without the drafter; where the time is taken is not
 stated there), not measured here; its criterion is an answer within the period, the station's is 101 ms after the
-request. Seven robots are what this card holds on the station's clock. A robot's step takes 27 ms of the worker
-alone and 19 to 22 ms in a group of two to four (observations and action turns in shared passes, FlashRT
-`docs/ora_b200_sm100.md`); the scheduler shares observations once the worker is busy more than 90 % of the time
-(with four robots none, with six a third in pairs, with eight a third in fours) and, with time to spare, lets no
-request wait for another's. Before observations were shared, six `real` robots were inside 100 ms in 95 % of the
-chunks and seven in 60 %. Past its capacity the server answers 44 requests a second (16 robots on the station's
-clock, their reasoning turns included; the published SGLang figure is 50 with 16). The FP8 pair's request is 38 ms:
-six robots were too many for it before shared observations (100 ms, 53 % within 100 ms).
+request. Seven robots keep the station's 100 ms on this card; eight and nine keep it in 95 % of the chunks (a
+second run of eight `abc-sim` robots: 57.5 / 92.8 ms, 99.7 %). A robot's step takes 27 ms of the worker alone and
+19 / 16 / 15 ms in a group of two / three / four (observations, action turns and their tails in shared passes, the
+sessions' state kernels side by side: FlashRT `docs/ora_b200_sm100.md`); the scheduler shares observations once
+the worker is busy more than 90 % of the time (with four robots none, with six a quarter in pairs, with eight two
+thirds in pairs and threes) and, with time to spare, lets no request wait for another's. Before observations were
+shared, six `real` robots were inside 100 ms in 95 % of the chunks and seven in 60 %. Past its capacity the server
+answers 47 requests a second (16 robots on the station's clock, their reasoning turns included; the published
+SGLang figure is 50 with 16). The FP8 pair's request is 38 ms: six robots run 64.1 / 113 ms with it, 98 % within
+100 ms, and seven 73.4 / 113 ms, 93 % (before shared observations six were too many: 100 ms, 53 %).
 
 With admission in front (`cards.py`): nine robots on the station's clock ask, four are admitted and run 99.5 % on
 time (28 to 55 ms), five are refused at the door with the reason (a fifth would be 0.90 of the period against the
 default limit of 0.80). Admission does not count on robots sharing their passes (its workers run every observation
-alone); behind `serve.py` they do, and seven run on time in the table above: `--load-max` moves the limit for
+alone); behind `serve.py` they do, and seven to nine run on time in the table above: `--load-max` moves the limit for
 whoever accepts that.
 
 What is different, side by side:
