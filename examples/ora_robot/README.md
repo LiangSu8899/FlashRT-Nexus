@@ -10,9 +10,10 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
 
 ## Layout
 
-- `serve.py`: the official `StreamingInferenceServer` with this backend. The cameras' JPEGs are decoded
-  concurrently ahead of the official parser, which then finds each image already decoded by the same function,
-  byte for byte.
+- `serve.py`: the official `StreamingInferenceServer` with this backend. The cameras' JPEGs are decoded ahead of
+  the official parser, which then finds each image already decoded: on the GPU by FlashRT's decoder where the
+  card's library has it (the frames stay on the device; its pixels are libjpeg's, the official decoder's bit for
+  bit), else by the official function, the cameras concurrently (`--jpeg`).
 - `session.py`: `OraFlashRtBackend`, the episode backend the official server drives. One episode is one resident
   model sequence. Every turn runs on one worker thread that owns the model and its graphs.
 - `fleet.py`: `OraFleetBackend`, the same for several robots at once (`--robots N`): the official protocol over
@@ -93,6 +94,11 @@ wheel of the official environment installs one.)
 The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-up turns have run. Options:
 - `--no-graphs`: eager turns;
 - `--no-speculate`: no speculative re-sent turn;
+- `--jpeg device|nvjpeg|host`: where the cameras' JPEGs are decoded. `device` (the default where the card's
+  FlashRT library has the decoder: SM 10.0): on the GPU, entropy decode included, with the pixels of the official
+  decoder bit for bit; an image that is not a plain baseline JPEG goes to the official decoder. `nvjpeg`: nvJPEG
+  through torchvision, whose chroma upsampling and IDCT are not libjpeg's (the pixels differ: on hard chroma edges
+  by up to half the range). `host`: the official decoder, the cameras concurrently (the default elsewhere);
 - `--serial-jpeg`: the official one-after-another decode;
 - `--action-temperature`, `--action-top-k`, `--text-temperature` (0: greedy text), `--text-top-k`,
   `--max-context-tokens`.

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import hashlib
 import json
 import os
@@ -87,19 +88,30 @@ class _ParallelJpegServer(StreamingInferenceServer):
             self._decoded.clear()
 
 
-class _GpuJpegServer(StreamingInferenceServer):
-    """The official server with the cameras' JPEGs decoded on the GPU (nvJPEG through torchvision, one batch per
-    observation) and left there: the model reads the frames without a host copy. Each image's header is checked by
-    the official rule first (JPEG, RGB, the contract's size), then the pixels are decoded on the device; an image
-    nvJPEG refuses goes to the official decoder, which decodes it or raises its own error. nvJPEG's chroma upsampling
-    and IDCT are not libjpeg's: the pixels differ slightly from the default decoder's (README, --gpu-jpeg)."""
+class _DeviceJpegServer(StreamingInferenceServer):
+    """The official server with the cameras' JPEGs decoded on the GPU and left there: the model reads the frames
+    without a host copy. Each image's header is checked by the official rule first (JPEG, RGB, the contract's size),
+    then the pixels are decoded on the device.
 
-    def __init__(self, *args, **kwargs):
+    exact (the default): FlashRT's decoder, whose pixels are libjpeg's -- the official decoder's -- bit for bit
+    (flash_rt.hardware.blackwell.jpeg_rgb); an image it does not take (not a plain baseline JPEG) goes to the official
+    decoder, which decodes it or raises its own error.
+    not exact: nvJPEG through torchvision, one batch per observation. Its chroma upsampling and IDCT are not
+    libjpeg's: the pixels differ from the official decoder's (README, --jpeg)."""
+
+    def __init__(self, *args, exact: bool = True, **kwargs):
         import ora.inference.streaming.server as srv
 
         super().__init__(*args, **kwargs)
         self._decoded = {}
+        self._exact = exact
+        self._lock = threading.Lock()
         self._stream = torch.cuda.Stream()
+        if exact:
+            from flash_rt.hardware.blackwell import jpeg_rgb
+            shapes = self.config.camera_shapes
+            self._jpeg = jpeg_rgb.JpegRgb(images=min(4, max(1, len(shapes))),
+                                          max_pixels=max(1 << 20, max(h * w for h, w, _ in shapes)))
         decoded, decode = self._decoded, srv.decode_jpeg_rgb
 
         def lookup(payload, shape):
@@ -127,13 +139,29 @@ class _GpuJpegServer(StreamingInferenceServer):
         except (OSError, Image.DecompressionBombError) as exc:
             raise ProtocolError("Invalid observation JPEG") from exc
 
+    def _frames(self, payloads):
+        """Device frames [H, W, 3] uint8 of the payloads; None where the official decoder is to decode."""
+        if self._exact:
+            out, n = [], self._jpeg.n
+            for i in range(0, len(payloads), n):
+                out += self._jpeg.decode([bytes(p) for p in payloads[i:i + n]])
+            return out
+        from torchvision.io import ImageReadMode, decode_jpeg
+        try:
+            with torch.cuda.stream(self._stream):
+                data = [torch.frombuffer(bytearray(p), dtype=torch.uint8) for p in payloads]
+                frames = [t.permute(1, 2, 0).contiguous()
+                          for t in decode_jpeg(data, device="cuda", mode=ImageReadMode.RGB)]
+            self._stream.synchronize()
+            return frames
+        except RuntimeError:                     # nvJPEG refused one: the official decoder takes these images
+            return [None] * len(payloads)
+
     def _observation_from_message(self, message, camera_shapes=None):
         if message.get("image_encoding") == "jpeg":
             images = tuple(message.get("images") or ())
             shapes = self.config.camera_shapes if camera_shapes is None else camera_shapes
             if len(images) == len(shapes) and sum(h * w * c for h, w, c in shapes) <= self.config.max_message_size:
-                from torchvision.io import ImageReadMode, decode_jpeg
-
                 ok = []
                 for im, sh in zip(images, shapes):
                     try:
@@ -141,17 +169,12 @@ class _GpuJpegServer(StreamingInferenceServer):
                         ok.append((im, sh))
                     except BaseException as e:   # raised where the official parser decodes this image
                         self._decoded[id(im)] = (im, sh, e)
-                try:
-                    with torch.cuda.stream(self._stream):
-                        data = [torch.frombuffer(bytearray(im), dtype=torch.uint8) for im, _ in ok]
-                        frames = [t.permute(1, 2, 0).contiguous()
-                                  for t in decode_jpeg(data, device="cuda", mode=ImageReadMode.RGB)] if data else []
-                    self._stream.synchronize()
+                if ok:
+                    with self._lock:
+                        frames = self._frames([im for im, _ in ok])
                     for (im, sh), t in zip(ok, frames):
-                        if tuple(t.shape) == tuple(sh):
+                        if t is not None and tuple(t.shape) == tuple(sh):
                             self._decoded[id(im)] = (im, sh, DeviceFrame(t, bytes(im)))
-                except RuntimeError:             # nvJPEG refused one: the official decoder takes these images
-                    pass
         try:
             return super()._observation_from_message(message, camera_shapes)
         finally:
@@ -186,8 +209,11 @@ def main():
     ap.add_argument("--no-graphs", action="store_true")
     ap.add_argument("--no-speculate", action="store_true", help="no speculative turn for the re-sent frame")
     ap.add_argument("--serial-jpeg", action="store_true", help="decode the cameras' JPEGs one after another")
-    ap.add_argument("--gpu-jpeg", action="store_true",
-                    help="decode the cameras' JPEGs on the GPU (nvJPEG): faster, pixels differ slightly from libjpeg's")
+    ap.add_argument("--jpeg", choices=("device", "nvjpeg", "host"), default=None,
+                    help="where the cameras' JPEGs are decoded. device (the default where the card's FlashRT library "
+                         "has the decoder): on the GPU with libjpeg's pixels, the official decoder's bit for bit; "
+                         "nvjpeg: nvJPEG on the GPU (pixels differ from the official decoder's); host: the official "
+                         "decoder, the cameras concurrently")
     ap.add_argument("--robots", type=int, default=1, help="concurrent episodes; > 1 (or --fleet): stage scheduler")
     ap.add_argument("--fleet", action="store_true", help="the fleet backend also for one robot")
     ap.add_argument("--no-batch", action="store_true", help="fleet: action turns never share their weight passes")
@@ -242,7 +268,17 @@ def main():
                               norm_stats=norm_stats, turns=a.startup_warmup_turns,
                               prompt=a.startup_warmup_prompt or DEFAULT_WARMUP_PROMPT)
 
-    server = (_GpuJpegServer if a.gpu_jpeg else StreamingInferenceServer if a.serial_jpeg else _ParallelJpegServer)(
+    jpeg = a.jpeg
+    if jpeg is None:
+        from flash_rt.hardware.blackwell import jpeg_rgb
+        jpeg = "device" if jpeg_rgb.available() else "host"
+    if a.serial_jpeg:
+        make_server = StreamingInferenceServer
+    elif jpeg == "host":
+        make_server = _ParallelJpegServer
+    else:
+        make_server = functools.partial(_DeviceJpegServer, exact=jpeg == "device")
+    server = make_server(
         backend,
         StreamingServerCfg(
             checkpoint_sha256=_sha256(a.policy / "model.safetensors"),

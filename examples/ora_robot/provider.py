@@ -40,8 +40,8 @@ def ora_model(policy, drafter=None, camera_shapes=((450, 600),) * 3, device="cud
 
 
 class DeviceFrame:
-    """A camera frame decoded on the device (serve.py --gpu-jpeg): the HWC uint8 tensor the model reads, and the JPEG
-    bytes it was decoded from. Two such frames are the same frame when their bytes are (the decoder is
+    """A camera frame decoded on the device (serve.py --jpeg device / nvjpeg): the HWC uint8 tensor the model reads,
+    and the JPEG bytes it was decoded from. Two such frames are the same frame when their bytes are (the decoder is
     deterministic), so a re-sent frame is recognized without reading pixels back from the device."""
     __slots__ = ("tensor", "payload")
     dtype = np.dtype(np.uint8)
