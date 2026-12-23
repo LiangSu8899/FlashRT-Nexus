@@ -116,7 +116,7 @@ python <FlashRT-Nexus>/examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafte
 `--robots N` serves N concurrent episodes from the one model (`fleet.py`): a session of episode state per robot, and
 the stage scheduler of `flashrt_nexus` decides between units of work (observe, action tokens, one reasoning round)
 which robot's turn runs next: action requests by deadline, reasoning one round at a time, action turns of several
-robots in shared weight passes. One RTX PRO 6000 Blackwell Server Edition, reference station in real time, median
+robots in shared weight passes -- and, on a B200, their steady observations too (`--batch-observe`). One RTX PRO 6000 Blackwell Server Edition, reference station in real time, median
 action request latency and chunks the station counts late per episode (of 119):
 
 | Robots | This example | Ora SGLang | Ora TensorRT-LLM (a process per robot) |
@@ -251,8 +251,13 @@ the GPU with the official decoder's pixels (`--jpeg device`, the default on this
 
 Per task (10 seeds each): count one into opaque box 10/10 and 10/10; in-hand transfer 7/10 and 8/10; turn mug right
 side up 5/10 and 6/10. A reasoning turn's text takes 11 ms and 4.7 ms per verify round (8.7 tokens a round in these
-episodes); the speculative re-sent turn was right for all 170 re-sent observations. Several robots on this card:
-[`docs/fleet_admission.md`](../../docs/fleet_admission.md).
+episodes); the speculative re-sent turn was right for all 170 re-sent observations.
+
+Several robots on this card (`--robots N`, virtual robots on the station's clock; request to action p50 / p99 and
+the chunks answered within 100 ms): 4 robots 35.7 / 64.5 ms, 100 %; 6 robots 53.2 / 88.4 ms, 100 %; 7 robots
+70.5 / 126 ms, 88 % (with the `abc-sim` cameras 60.4 / 97.1 ms, 99.6 %). Steady observations of robots that wait
+together share their weight passes here, with the bits of each robot's own turn. The table, next to the numbers
+SGLang publishes for this card: [`docs/fleet_admission.md`](../../docs/fleet_admission.md).
 
 ### Jetson AGX Thor
 
