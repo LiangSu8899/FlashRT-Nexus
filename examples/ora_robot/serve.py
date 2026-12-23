@@ -36,6 +36,7 @@ if __package__:
     from .media import LazyHost  # noqa: E402
     from .provider import DeviceFrame, ora_model  # noqa: E402
     from .session import OraFlashRtBackend  # noqa: E402
+    from .targets import program_class, shared_observations  # noqa: E402
 else:   # run as a file
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # flashrt_nexus
@@ -43,6 +44,7 @@ else:   # run as a file
     from media import LazyHost  # noqa: E402
     from provider import DeviceFrame, ora_model  # noqa: E402
     from session import OraFlashRtBackend  # noqa: E402
+    from targets import program_class, shared_observations  # noqa: E402
 
 EMBODIMENT = "xdof_bimanual_chunk_rel_eef_rot6d_measured_anchor"
 
@@ -237,14 +239,14 @@ def main():
         keys.append(k)
         shapes.append((h, w, 3))
     t0 = time.perf_counter()
-    more = {}
+    more, share_obs = {}, False
     if a.robots > 1 and not a.no_batch and a.batch_observe != "off":
-        # room in the prefill buffers for the observations of up to four robots (OraRtx.observe_batch)
-        import torch
         from flash_rt.models.ora.layout import OraLayout
-        from targets import program_class
         program = program_class(torch.cuda.get_device_capability(0))
-        if hasattr(program, "observe_batch"):
+        share_obs = shared_observations(a.batch_observe, program)
+        if share_obs:
+            # room in the prefill buffers for the observations of up to four robots (OraRtx.observe_batch); on a
+            # card that does not share them the model is the one a single robot gets
             more["max_turn_rows"] = min(a.robots, 4) * program.turn_rows_for(OraLayout(a.policy), [s[:2] for s in shapes])
     model = ora_model(a.policy, a.drafter, camera_shapes=[s[:2] for s in shapes], max_seq=a.max_context_tokens,
                       action_temperature=a.action_temperature, action_top_k=a.action_top_k, **more)
@@ -257,7 +259,6 @@ def main():
     fleet = a.fleet or a.robots > 1
     # the checkpoint's own adapter for chats with media and authored plans, built when the first one comes
     host = LazyHost(a.policy, keys, a.embodiment_id)
-    share_obs = a.batch_observe == "on" or (a.batch_observe == "auto" and getattr(model, "observe_batch_exact", False))
     backend = (OraFleetBackend(model, robots=a.robots, budget_ms=a.budget_ms, phase_hold_ms=a.phase_hold_ms,
                                speculate=not a.no_speculate, batch=not a.no_batch, batch_observe=share_obs,
                                host=host) if fleet

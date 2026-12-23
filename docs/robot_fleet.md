@@ -132,7 +132,9 @@ comes out on the reasoning route goes on on its own session. An episode's first 
 its own sampling options, and frames of other sizes than the server's cameras go alone. After a reasoning turn the client
 sends the same frame again: that turn is computed ahead as an `IDLE` turn under a capsule and cancelled (state and
 random stream restored) if another frame arrives. After a shared action turn each robot's tail rows run as an `IDLE`
-unit, on the session's own buffers without binding it where the program can (FlashRT `act_finish_parked`). Every episode has its own random stream, seeded from the client's episode seed. A
+unit: on the bound session, or, on a server that shares observations, on the session's own buffers without binding
+it (FlashRT `act_finish_parked`). On a card where observations are not shared the model, its buffers and the stages
+of a request are the ones they were. Every episode has its own random stream, seeded from the client's episode seed. A
 speculative turn that fails is rolled back. If the rollback itself fails, or the tail rows after a shared action
 turn fail, the episode state is unknown: that episode refuses requests until it is reset, and the other robots are
 served as before. A session whose opening reset fails or is cancelled gives its slot back once the worker is done

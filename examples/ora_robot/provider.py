@@ -387,8 +387,10 @@ class OraProvider:
             client.chat_active = False         # an action turn ends an operator chat
             if res is not None:                # the tail rows: idle work of this turn, before the session's next one
                 emit("answered")
-                if session is not None and hasattr(m, "act_finish_parked"):
-                    yield fleet.unit("tail", IDLE, bound=False)     # on the session's own buffers: nothing is bound
+                # with shared observations (their preparation captured each session's tail graph): on the session's
+                # own buffers, nothing is bound. Else on the bound session, as the program's cards were measured
+                if session is not None and self.obs_sizes and hasattr(m, "act_finish_parked"):
+                    yield fleet.unit("tail", IDLE, bound=False)
                     m.act_finish_parked(session)
                     m.wait()                   # (the stage's time is then the tail's: what the scheduler plans with)
                 else:

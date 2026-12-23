@@ -528,6 +528,28 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(i, len(order) - 2)                  # some of a's rounds came after b's request
         self.assertEqual(sum(1 for x in order if x == ("a", "round")), 3)
 
+    async def test_tail_stays_on_the_bound_session_without_shared_observations(self):
+        """A program that can run a tail on parked state is asked to only where observations are shared too (their
+        preparation is what captured the tail graphs)."""
+        a, b = await self.start(lambda s: "action", speculate=False)
+        self.m.act_finish_parked = lambda s: self.fail("the parked tail, on a server that does not share observations")
+        await self.infer(a, obs(1))
+        await self.infer(b, obs(2))
+        self.b.sched.expect("third", self.b.sched.clock() + 60)
+        n = len(self.m.log)
+        self.m.gate = threading.Event()
+        ta = asyncio.create_task(self.infer(a, obs(3)))
+        await asyncio.sleep(0.02)
+        tb = asyncio.create_task(self.infer(b, obs(4)))
+        await asyncio.sleep(0.02)
+        self.m.gate.set()
+        await asyncio.gather(ta, tb)
+        await self.idle()
+        log = self.m.log[n:]
+        self.assertEqual(log[2][:2], ("batch", ("a", "b")))
+        self.assertEqual(sorted(log[3:]), [("a", "tail"), ("b", "tail")])
+        self.assertEqual(self.b.fleet.shared.get("observe"), None)
+
     async def test_action_turns_waiting_together_share_one_batch(self):
         a, b = await self.start(lambda s: "action", speculate=False)
         await self.infer(a, obs(1))
@@ -853,6 +875,37 @@ class SharedObservationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(log[1][0], "batch")
         self.assertLessEqual({"a", "b", "c"}, set(log[1][1]))
         self.assertEqual([e[1].kw["actions"] for e in out], [["a"], ["b"], ["c"]])
+
+
+class SharedObservationsByProgram(unittest.TestCase):
+    """targets.shared_observations: `auto` shares only where the program class says a shared observation is a solo
+    turn's bits; everywhere else the server is the one it was (same model, same stages)."""
+
+    def test_auto_follows_the_class_and_on_the_program(self):
+        spec = importlib.util.spec_from_file_location("targets_shared", ROOT / "examples" / "ora_robot" / "targets.py")
+        targets = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = targets                  # (dataclasses look the module up while it is executed)
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(targets)
+
+        class Exact:                                       # the B200 program
+            observe_batch_exact = True
+
+            def observe_batch(self):
+                pass
+
+        class ByBuild:                                     # the shared program: what its options give
+            observe_batch_exact = property(lambda self: True)
+
+            def observe_batch(self):
+                pass
+
+        class Without:
+            pass
+        ask = targets.shared_observations
+        self.assertEqual([ask("auto", p) for p in (Exact, ByBuild, Without)], [True, False, False])
+        self.assertEqual([ask("on", p) for p in (Exact, ByBuild, Without)], [True, True, False])
+        self.assertEqual([ask("off", p) for p in (Exact, ByBuild, Without)], [False, False, False])
 
 
 class ProgramByCard(unittest.TestCase):

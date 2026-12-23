@@ -49,6 +49,16 @@ def program_class(capability):
     return getattr(importlib.import_module(t.module), t.program)
 
 
+def shared_observations(mode: str, program) -> bool:
+    """Does `serve.py --batch-observe <mode>` share the robots' steady observations on a card with this program
+    class? "on": wherever the program has them (`observe_batch`). "auto": where the class itself says that a shared
+    observation gives every robot the bits of its own turn (`observe_batch_exact = True` on the class; a program
+    for which that depends on the build is left as it is, and so is the model made for it)."""
+    if mode not in ("on", "auto") or not hasattr(program, "observe_batch"):
+        return False
+    return mode == "on" or getattr(program, "observe_batch_exact", False) is True
+
+
 if __name__ == "__main__":
     major, _, minor = sys.argv[1].partition(".")
     try:
