@@ -2,7 +2,7 @@
 import threading
 import unittest
 
-from flashrt_nexus.stage_scheduler import ACTION, IDLE, TEXT, Cancelled, StageScheduler, Unit
+from flashrt_nexus.stage_scheduler import ACTION, IDLE, TEXT, Cancelled, DeadlinePolicy, StageScheduler, Unit
 
 
 class Clock:
@@ -290,6 +290,131 @@ class StageSchedulerTest(unittest.TestCase):
         self.assertEqual(tr[-2:], [("a", "tail"), ("b", "tail")])
         self.assertEqual((s.stats["shared"], s.stats["shared_turns"]), (1, 2))
         self.assertAlmostEqual(s.est["actx2"], 0.019)
+
+    def test_a_unit_that_needs_no_session_runs_without_binding_one(self):
+        s, clock, port = make(est={"arrive": 0.0002, "observe": 0.033, "act": 0.017})
+        tr = []
+
+        def turn(name):
+            def gen():
+                tr.append((name, "arrive", port.active))     # host-side work: whoever is bound stays bound
+                yield Unit("observe")
+                assert port.active == name
+                tr.append((name, "observe"))
+                return name
+            return gen()
+        s.submit("a", action(s, clock, port, "a", []), "observe", ACTION, deadline=1.0)
+        drain(s)
+        n = len(port.log)
+        tb = s.submit("b", turn("b"), "arrive", ACTION, deadline=2.0, bound=False)
+        s.run_next()
+        self.assertEqual((tr, len(port.log)), ([("b", "arrive", "a")], n))
+        s.run_next()
+        self.assertEqual((tr[-1], port.log[n:], tb.result), (("b", "observe"), ["b"], "b"))
+
+    def test_first_stage_shared_after_an_unbound_arrival(self):
+        """Turns that arrive (unbound) and then wait at a shared first stage run it together; one alone runs it
+        on its session."""
+        s, clock, port = make(est={"arrive": 0.0002, "observe": 0.033, "observex2": 0.05, "act": 0.017})
+        s.join_from["observe"] = "arrive"
+        tr = []
+        s.shared["observe"] = lambda group: (tr.append(("shared", tuple(group))), [f"o-{g}" for g in group])[1]
+
+        def turn(name):
+            def gen():
+                got = yield Unit("observe", share="observe")
+                if got is None:
+                    assert port.active == name
+                    got = "alone"
+                tr.append((name, got))
+                return got
+            return gen()
+        s.expect("x", 100.0); s.expect("y", 100.0)            # a loaded server
+        ta = s.submit("a", turn("a"), "arrive", ACTION, deadline=1.0, bound=False)
+        tb = s.submit("b", turn("b"), "arrive", ACTION, deadline=1.1, bound=False)
+        drain(s)
+        self.assertEqual(tr, [("shared", ("a", "b")), ("a", "o-a"), ("b", "o-b")])
+        self.assertEqual(port.log, [])                        # nothing was bound at any point
+        tc = s.submit("c", turn("c"), "arrive", ACTION, deadline=2.0, bound=False)
+        drain(s)
+        self.assertEqual((tr[-1], port.log, tc.result), (("c", "alone"), ["c"], "alone"))
+
+    def first_stage(self, share_first):
+        """Two sessions whose requests arrive together, on a server with four active sessions; pair(slack) serves
+        one request of each (due `slack` after it arrives) and returns how their first stage ran."""
+        clock, port = Clock(), Port()
+        s = StageScheduler(port, DeadlinePolicy(share_first=share_first), clock=clock,
+                           estimates={"arrive": 0.0002, "observe": 0.013, "observex2": 0.022, "act": 0.011})
+        s.request_kinds = ("observe", "act")
+        s.join_from["observe"] = "arrive"
+        s.first.add("observe")
+        tr = []
+
+        def shared(group):
+            clock.t += 0.022
+            tr.append(tuple(group))
+            return [f"o-{g}" for g in group]
+        s.shared["observe"] = shared
+
+        def turn(name):
+            def gen():
+                got = yield Unit("observe", share="observe")
+                if got is None:
+                    clock.t += 0.013
+                    tr.append(name)
+                clock.t += 0.011
+                return got
+            return gen()
+        s.expect("x", 1e6); s.expect("y", 1e6)
+
+        def pair(slack=0.100):
+            del tr[:]
+            s.submit("a", turn("a"), "arrive", ACTION, deadline=clock.t + slack, bound=False)
+            s.submit("b", turn("b"), "arrive", ACTION, deadline=clock.t + slack + 0.001, bound=False)
+            drain(s)
+            return list(tr)
+        self.sched, self.trace = s, tr
+        return clock, pair
+
+    def test_busy_worker_clears_the_idle_turn_a_request_waits_behind(self):
+        """A request queued behind its session's unfinished idle turn (its last request's tail) is not at the first
+        stage yet: a busy worker runs that idle turn first, so that the request shares the stage."""
+        clock, pair = self.first_stage("loaded")
+        for _ in range(60):
+            pair()                                            # busy for more than a second: first stages share
+        s, tr = self.sched, self.trace
+
+        def tail():
+            clock.t += 0.003
+            tr.append("tail-b")
+            return None
+            yield
+        s.submit("b", tail(), "tail", IDLE)                   # b's tail is still to do when its next request comes
+        self.assertEqual(pair(), ["tail-b", ("a", "b")])
+        self.assertEqual(s.stats["cleared"], 1)
+
+    def test_first_stage_shared_whenever_turns_wait_together(self):
+        clock, pair = self.first_stage("always")
+        self.assertEqual(pair(), [("a", "b")])
+
+    def test_first_stage_shared_only_where_a_deadline_needs_it(self):
+        clock, pair = self.first_stage("needed")
+        self.assertEqual(pair(), ["a", "b"])                  # each is on time as a whole request on its own
+        self.assertEqual(pair(0.027), [("a", "b")])           # one after the other, the second would be late
+
+    def test_first_stage_shared_while_the_worker_is_busy_most_of_the_time(self):
+        """share_first "loaded" (the default): with time to spare a request does not wait for another's first
+        stage; once the worker has been busy for a second, requests that wait together share it; and not any
+        more after it has had time to spare again."""
+        clock, pair = self.first_stage("loaded")
+        self.assertEqual(pair(), ["a", "b"])
+        for _ in range(60):                                   # back to back for more than a second
+            got = pair()
+        self.assertEqual(got, [("a", "b")])
+        clock.t += 3.0                                        # idle
+        self.assertEqual(pair(), ["a", "b"])
+        with self.assertRaises(ValueError):
+            DeadlinePolicy(share_first="sometimes")
 
     def test_turn_at_a_shared_unit_waits_for_one_that_would_otherwise_be_late(self):
         s, clock, port = make()

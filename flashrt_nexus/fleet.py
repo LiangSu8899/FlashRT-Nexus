@@ -129,25 +129,27 @@ class Lease:
         self.stats = dict(requests=0, late=0, held_ms=0.0)
         self._lock = threading.Lock()   # a turn is queued or the lease is closed, never both at once
 
-    def _queue(self, gen: Generator, stage: str, klass: int, deadline=None, on_done=None) -> Turn:
+    def _queue(self, gen: Generator, stage: str, klass: int, deadline=None, on_done=None, bound: bool = True) -> Turn:
         """Queue a turn on the session, unless the lease is closed. Under the lock `close()` takes: a turn queued
         here is ahead of close's own step on the worker, so the session is not given back before it has run."""
         with self._lock:
             if self.closed:
                 raise LeaseClosed("the lease is closed: its session is no longer this client's")
-            return self.fleet.sched.submit(self.session, gen, stage, klass, deadline, on_done)
+            return self.fleet.sched.submit(self.session, gen, stage, klass, deadline, on_done, bound=bound)
 
     def arrive(self) -> Arrival:
         self.stats["requests"] += 1
         return self.clock.arrive(self.fleet.sched.clock())
 
-    def submit(self, gen: Generator, a: Arrival, stage: str, rest_stage: str | None = None, on_done=None) -> Turn:
+    def submit(self, gen: Generator, a: Arrival, stage: str, rest_stage: str | None = None, on_done=None,
+               bound: bool = True) -> Turn:
         """Queue the turn of a request. A client at rest has no chunk due: its turn is not a deadline for the others
         to yield to, but it is served before reasoning stages (`rest_stage`: the name its first stage is timed
-        under, when it costs something else than a playing client's)."""
+        under, when it costs something else than a playing client's). bound False: the turn's first stage needs no
+        session bound (host-side preparation before a shared stage)."""
         if a.waiting:
-            return self._queue(gen, rest_stage or stage, TEXT, None, on_done)
-        return self._queue(gen, stage, ACTION, a.due, on_done)
+            return self._queue(gen, rest_stage or stage, TEXT, None, on_done, bound)
+        return self._queue(gen, stage, ACTION, a.due, on_done, bound)
 
     def aside(self, gen: Generator, stage: str, on_done=None) -> Turn:
         """Queue a turn that answers no chunk request (an operator's question to the model): the client is at rest
@@ -259,14 +261,17 @@ class Fleet:
                     self.sched.join_from[name] = st["after"]
         if self.shared:
             self.sched.max_share = max(max(w) for w in self.shared.values())
+        for name, st in d["stages"].items():         # shared stages that open a request (after an unbound step)
+            if name in self.shared and st.get("after") and st["after"] not in d["request"]:
+                self.sched.first.add(name)
         self.sessions = [provider.open_session(None) for _ in range(sessions)]
         self.free = list(self.sessions)
         self.live: list = []                          # the open leases
         self.sched.start()
 
-    def unit(self, stage: str, klass: int | None = None) -> Unit:
+    def unit(self, stage: str, klass: int | None = None, bound: bool = True) -> Unit:
         """What a turn yields before `stage`: shared when the provider declared it so (and sharing is on)."""
-        return Unit(stage, klass, stage if stage in self.shared else None)
+        return Unit(stage, klass, stage if stage in self.shared else None, bound)
 
     def answered(self):
         """For a turn: its request's answer just went out, the stage it is in goes on (StageScheduler.answered)."""
