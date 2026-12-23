@@ -393,6 +393,29 @@ class StageSchedulerTest(unittest.TestCase):
         self.assertEqual(pair(), ["tail-b", ("a", "b")])
         self.assertEqual(s.stats["cleared"], 1)
 
+    def test_busy_worker_clears_idle_turns_of_one_shared_unit_together(self):
+        """... and when that idle turn waits at a shared unit, with the other idle turns that wait there (the tails
+        of one shared action turn): one call."""
+        clock, pair = self.first_stage("loaded")
+        for _ in range(60):
+            pair()
+        s, tr = self.sched, self.trace
+        s.shared["tail"] = lambda group: (tr.append(("tails", tuple(group))), [True] * len(group))[1]
+
+        def tail(name):
+            def gen():
+                got = yield Unit("tail", IDLE, share="tail", bound=False)
+                if got is None:
+                    tr.append(f"tail-{name}")
+                return got
+            return gen()
+        for name in "bc":                                     # c has a tail to do and no request waiting
+            s.submit(name, tail(name), "answer", IDLE, bound=False)
+            self.assertTrue(s.run_next())                     # (each turn up to its tail: the unit before it)
+        got = pair()                                          # a's request is at the stage, b's behind b's tail
+        self.assertEqual((got[0][0], sorted(got[0][1]), got[1:]), ("tails", ["b", "c"], [("a", "b")]))
+        self.assertEqual(s.stats["cleared"], 1)
+
     def test_first_stage_shared_whenever_turns_wait_together(self):
         clock, pair = self.first_stage("always")
         self.assertEqual(pair(), [("a", "b")])

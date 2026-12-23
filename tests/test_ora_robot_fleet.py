@@ -743,6 +743,17 @@ class SharingModel(FakeModel):
         s["tail"] = True
         self.log.append((s["name"], "tail"))
 
+    tail_batch_exact = False                                 # (TailSharingModel: the tails in one pass too)
+
+    def tail_batch_ok(self, n):
+        return 2 <= n <= 4
+
+    def act_finish_batch(self, sessions):
+        assert all(self.active is not s for s in sessions)
+        for s in sessions:
+            s["tail"] = True
+        self.log.append(("tail batch", tuple(sorted(s["name"] for s in sessions))))
+
     def wait(self):
         pass
 
@@ -764,8 +775,10 @@ class SharedObservationTest(unittest.IsolatedAsyncioTestCase):
     alone, on an episode's first turn or with their own sampling they are ordinary turns."""
     infer, kinds, idle = staticmethod(FleetTest.infer), staticmethod(FleetTest.kinds), FleetTest.idle
 
+    model_class = None
+
     async def start(self, route, names="abc", **kw):
-        self.m = SharingModel(route)
+        self.m = (self.model_class or SharingModel)(route)
         kw.setdefault("phase_hold_ms", 0)
         kw.setdefault("budget_ms", 5000)                     # (deadlines play no part in these tests)
         self.b = fleet.OraFleetBackend(self.m, robots=len(names), log_text=False, speculate=False, **kw)
@@ -818,6 +831,25 @@ class SharedObservationTest(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(ea[1].kw["timing"]["shared"], 2.0)
         self.assertEqual((a.slot["observed"], b.slot["observed"], a.slot["acted"], b.slot["acted"]), (2, 2, 2, 2))
         self.assertEqual(self.b.sched.measured.get("observex2"), 1)
+
+    async def test_tails_of_a_shared_action_turn_run_as_one(self):
+        """Where the program says the tails of several robots in one pass leave each robot its own state, they are
+        a shared stage too: one call after the shared action turn."""
+        self.model_class = type("TailSharingModel", (SharingModel,), {"tail_batch_exact": True})
+        a, b, c = await self.start(lambda s: "action")
+        self.assertEqual(self.b.fleet.shared["tail"], (2, 3, 4))
+        await self.infer(a, obs(1))
+        await self.infer(b, obs(2))
+        n = len(self.m.log)
+        await self.together(c, (a, b))
+        log = [x for x in self.m.log[n:] if x[0] != "c"]
+        tails = [x for x in log if x[0] == "tail batch"]
+        self.assertEqual(len(tails), 1)
+        self.assertLessEqual({"a", "b"}, set(tails[0][1]))
+        self.assertFalse([x for x in log if x[1:] == ("tail",) and x[0] in "ab"])
+        self.assertTrue(a.slot["tail"] and b.slot["tail"])
+        await self.infer(a, obs(20))                         # ... and the robots go on
+        self.assertEqual(self.b.sched.measured.get("tailx2", 0) + self.b.sched.measured.get("tailx3", 0), 1)
 
     async def test_a_steady_observation_alone_is_an_ordinary_turn(self):
         a, b, c = await self.start(lambda s: "action")

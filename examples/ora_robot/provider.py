@@ -190,6 +190,11 @@ class OraProvider:
         # (OraRtx.observe_batch_ok: max_turn_rows of 2..4 turns)
         ok = getattr(model, "observe_batch_ok", lambda n: False)
         self.obs_sizes = tuple(n for n in (2, 3, 4) if self.batch and batch_observe and ok(n))
+        # the tails of a shared action turn in one pass (OraRtx.act_finish_batch), next to shared observations and
+        # where the program says each robot's state is its own tail's
+        ok_t = getattr(model, "tail_batch_ok", lambda n: False)
+        self.tail_sizes = tuple(n for n in (2, 3, 4) if self.obs_sizes and getattr(model, "tail_batch_exact", False)
+                                and ok_t(n))
 
     # ------------------------------------------------------------------------------------------ the contract
     def describe(self) -> dict:
@@ -202,7 +207,8 @@ class OraProvider:
         est = {"observe": 0.034, "observe_rest": 0.034, "observe_ahead": 0.024, "act": 0.017, "act_own": 0.020,
                "actx2": 0.019, "actx3": 0.021, "actx4": 0.023, "round": 0.008, "think_end": 0.004, "tail": 0.004,
                "arrive": 0.0002, "think_begin": 0.004}
-        return {"stages": {"arrive": {}, "observe": obs, "act": act, "act_own": {}, "tail": {}, "round": {},
+        tail = {"shared": self.tail_sizes, "exact": True} if self.tail_sizes else {}
+        return {"stages": {"arrive": {}, "observe": obs, "act": act, "act_own": {}, "tail": tail, "round": {},
                            "think_begin": {}, "think_end": {}},
                 "request": ("observe", "act"), "idle": ("tail",),
                 # first values (RTX PRO 6000); the scheduler replaces them with what it measures
@@ -231,6 +237,10 @@ class OraProvider:
                                           reuse=[i[2] for i in ins], info=info)
             tm["shared_obs"] = float(len(sessions))
             return [(r, dict(tm), inf) for r, inf in zip(routes, info)]
+        if stage == "tail":                    # the tail rows of their shared action turn, one pass for all
+            self.m.act_finish_batch(sessions)
+            self.m.wait()                      # (the stage's time is then the tails': what the scheduler plans with)
+            return [True] * len(sessions)
         rs = self.m.act_batch(sessions, timing=tm)
         return [(r, tm["action_ms"], len(sessions)) for r in rs]
 
@@ -390,9 +400,10 @@ class OraProvider:
                 # with shared observations (their preparation captured each session's tail graph): on the session's
                 # own buffers, nothing is bound. Else on the bound session, as the program's cards were measured
                 if session is not None and self.obs_sizes and hasattr(m, "act_finish_parked"):
-                    yield fleet.unit("tail", IDLE, bound=False)
-                    m.act_finish_parked(session)
-                    m.wait()                   # (the stage's time is then the tail's: what the scheduler plans with)
+                    done = yield fleet.unit("tail", IDLE, bound=False)
+                    if done is None:           # (not with other robots' tails)
+                        m.act_finish_parked(session)
+                        m.wait()               # (the stage's time is then the tail's: what the scheduler plans with)
                 else:
                     yield fleet.unit("tail", IDLE)
                     m.act_finish()

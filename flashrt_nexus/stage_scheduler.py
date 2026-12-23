@@ -188,7 +188,11 @@ class DeadlinePolicy:
             behind = [(dl, h.seq, h) for h, k, dl in heads if h is not t and k == ACTION and h.klass == IDLE]
             if behind:
                 sched.stats["cleared"] += 1
-                return min(behind, key=lambda x: x[:2])[2]
+                h = min(behind, key=lambda x: x[:2])[2]
+                if h.share is not None and h.share in sched.shared:     # ... with the turns that wait at its unit
+                    more = [x for x, _, _ in heads if x is not h and x.share == h.share][: sched.max_share - 1]
+                    return (h, *more) if more else h
+                return h
         short = [(dl, h.seq, h) for h, k, dl in heads if h is not t and k == ACTION and h.kind == src]
         if short and len(ready) + 1 < sched.max_share:
             dl_b, _, b = min(short, key=lambda x: x[:2])       # one unit short of the shared one: wait for it?
