@@ -42,17 +42,29 @@ def ora_model(policy, drafter=None, camera_shapes=((450, 600),) * 3, device="cud
 class DeviceFrame:
     """A camera frame decoded on the device (serve.py --jpeg device / nvjpeg): the HWC uint8 tensor the model reads,
     and the JPEG bytes it was decoded from. Two such frames are the same frame when their bytes are (the decoder is
-    deterministic), so a re-sent frame is recognized without reading pixels back from the device."""
-    __slots__ = ("tensor", "payload")
+    deterministic), so a re-sent frame is recognized without reading pixels back from the device.
+
+    host() is a host copy of the pixels, read back once on first use (numpy takes the frame through it; the
+    official adapter is handed host arrays: media.host_chat)."""
+    __slots__ = ("tensor", "payload", "_host")
     dtype = np.dtype(np.uint8)
     ndim = 3
 
     def __init__(self, tensor, payload):
-        self.tensor, self.payload = tensor, payload
+        self.tensor, self.payload, self._host = tensor, payload, None
 
     @property
     def shape(self) -> tuple:
         return tuple(self.tensor.shape)
+
+    def host(self) -> np.ndarray:
+        if self._host is None:
+            self._host = self.tensor.cpu().numpy()
+        return self._host
+
+    def __array__(self, dtype=None, copy=None):
+        a = self.host()
+        return a if dtype is None else a.astype(dtype)
 
 
 def same_frame(a, b) -> bool:

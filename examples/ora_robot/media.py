@@ -17,6 +17,17 @@ from pathlib import Path
 import numpy as np
 
 
+def host_chat(chat):
+    """The chat as the official adapter takes it: its observation's frames as host arrays. A frame the server decoded
+    on the device (provider.DeviceFrame) is read back: the adapter lowers the turn through PIL."""
+    obs = chat.observation
+    if obs is None or not any(hasattr(im, "host") for im in obs.images):
+        return chat
+    import dataclasses
+    images = tuple(im.host() if hasattr(im, "host") else im for im in obs.images)
+    return dataclasses.replace(chat, observation=dataclasses.replace(obs, images=images))
+
+
 class OraHost:
     """The checkpoint's adapter and observation encoder (host only), built on first use."""
 
@@ -56,6 +67,7 @@ class OraHost:
 
         if token_budget <= 0:
             raise ValueError("not enough remaining context for a chat reply")
+        chat = host_chat(chat)
         prepared = self.encoder.prepare_media_chat(chat, prompt=prompt, token_budget=token_budget)
         ids = prepared["input_ids"].reshape(-1).long()
         if chat.enable_thinking:
