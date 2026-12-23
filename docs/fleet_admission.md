@@ -69,6 +69,33 @@ unshared); four at half rate are placed together and run 100 % on time.
 Here the official servers answer one robot in time and no more. Admission places two of four robots on the station's
 clock (100 % on time at 44 ms); with admission off, three run 100 % on time in these tests.
 
+**One B200** (FlashRT's SM 10.0 path, 33 ms per request with the mixed NVFP4 pair; a cloud container on shared
+cores; the same robots, 100 chunks each; the cameras of the `real` preset, a 540 x 960 one and two 360 x 640, or the
+`abc-sim` preset's three 450 x 600). Request to action p50 / p99, and the chunks answered within 100 ms and within
+one period (166.7 ms):
+
+| Robots | `real` cameras | `abc-sim` cameras | SGLang, as it publishes for this card (`real`) |
+|---|---|---|---|
+| 1 | **33.5 / 37.4 ms**, 100 % / 100 % | **31.5 / 32.4 ms**, 100 % / 100 % | 47.2 / 48.0 ms |
+| 2 | **34.3 / 49.7 ms**, 100 % / 100 % | | |
+| 4 | **35.7 / 64.5 ms**, 100 % / 100 % | | 109.5 / 139.7 ms |
+| 6 | **58.7 / 148 ms**, 95 % / 99.7 % (a second run: 65.4 / 184 ms, 83 % / 97 %) | **38.7 / 91.4 ms**, 99.8 % / 100 % | 141.4 / 201.4 ms, 78 % within a period; 127.1 / 155.2 ms, 100 %, with synchronized micro-batching |
+| 7 | 84.8 / 241 ms, 60 % / 81 % | 69.6 / 213 ms, 65 % / 87 % | |
+| 8 | 65.0 / 248 ms, 58 % / 61 % | 80.7 / 245 ms, 60 % / 71 % | 157.3 ms, 69 % within a period (`abc-sim`) |
+
+The SGLang column is quoted from its cookbook page for Ora (without the drafter; where the time is taken is not
+stated there), not measured here; its criterion is an answer within the period, the station's is 101 ms after the
+request. Six robots are what this card holds on the station's clock: with seven the scheduler is busy 99 % of the
+time. Of a robot's step the observation (13.6 ms) runs for one session at a time; the action turn is shared
+(14.7 ms alone, 22 ms for four). Past its capacity the server answers 29 to 38 requests a second (the published
+SGLang figure is 50 with 16 robots): observations are not shared between sessions yet. The FP8 pair's request is
+38 ms: six robots are too many for it (100 ms, 53 % within 100 ms).
+
+With admission in front (`cards.py`): nine robots on the station's clock ask, four are admitted and run 99.5 % on
+time (28 to 55 ms), five are refused at the door with the reason (a fifth would be 0.90 of the period against the
+default limit of 0.80). Admission does not count on robots sharing an action turn; they do, and six run on time in
+the table above: `--load-max` moves the limit for whoever accepts that.
+
 What is different, side by side:
 
 | | Official TensorRT-LLM | Official SGLang | Nexus fleet |
@@ -79,6 +106,7 @@ What is different, side by side:
 | Several cards | robots dealt to the processes | robots dealt to the engines | placed on the card where they fit (`spread` / `pack`) |
 | A100 / A800 | not supported | not supported | supported (FlashRT's SM 8.0 path) |
 | H100 / H200 | supported (FP8 checkpoints) | supported (FP8 checkpoints) | supported (FlashRT's SM 9.0 path; FP8 or mixed checkpoints) |
+| B200 | supported | supported | supported (FlashRT's SM 10.0 path; mixed or FP8 checkpoints) |
 
 **Eight A800s** (Ora on FlashRT's SM 8.0 path, 97 ms per request; drawn-frame robots, 40 - 60 chunks each). The
 official stack does not run on these cards (it lists Hopper and Blackwell), so the comparison is the same serving

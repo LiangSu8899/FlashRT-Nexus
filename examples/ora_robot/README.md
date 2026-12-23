@@ -73,10 +73,11 @@ the other robots' stages like reasoning. A policy served without its drafter dec
 
 - FlashRT with `libflashrt_hybrid_sm120.so` built for SM 12.0 (FlashRT `docs/ora_rtx_sm120.md`), with
   `libflashrt_hybrid_sm110.so` and the `thor-fa4` extra on Jetson AGX Thor (`docs/ora_thor_sm110.md`), with
+  `libflashrt_hybrid_sm100.so` and the `thor-fa4` extra on a B200 (`docs/ora_b200_sm100.md`), with
   `libflashrt_hybrid_sm90.so` on an H100 / H200 (`docs/ora_rtx_sm90.md`), or with `libflashrt_hybrid_sm80.so` on an
   A100 / A800 (`docs/ora_rtx_sm80.md`); `provider.ora_model` picks the program by the card.
-- The `Amazon-FAR/Ora-NVFP4` policy and `Amazon-FAR/Ora-DFlash2-NVFP4` drafter; on an H100 / H200 also the
-  `Amazon-FAR/Ora-FP8` and `Amazon-FAR/Ora-DFlash2-FP8` pair of the official Hopper stacks.
+- The `Amazon-FAR/Ora-NVFP4` policy and `Amazon-FAR/Ora-DFlash2-NVFP4` drafter; on a B200 and on an H100 / H200 also
+  the `Amazon-FAR/Ora-FP8` and `Amazon-FAR/Ora-DFlash2-FP8` pair.
 - An Ora checkout (the `ora` package: the official server, protocol and harness).
 
 ## Run
@@ -231,6 +232,27 @@ above.
 | First request of an episode (median) | 253 ms | 162 ms | 1.56x |
 | Model time per episode (median) | 11.9 s | 6.1 s | 1.94x |
 | **Task success** | **12 / 15** | **12 / 15** | |
+
+### B200
+
+One B200 in a cloud container, FlashRT's SM 10.0 path (FlashRT `docs/ora_b200_sm100.md`) with the mixed NVFP4 pair;
+the station in real time with GPU rendering, seeds 0-9 x 3 tasks (30 episodes). The cameras' JPEGs are decoded on
+the GPU with the official decoder's pixels (`--jpeg device`, the default on this card).
+
+| | FlashRT native + this session | with W4A4 decode rows (`FRT_SM100_FP4_ROWS=1`) |
+|---|---|---|
+| Action request, p50 / p95 | **35.0 / 37.7 ms** | 34.0 / 36.2 ms |
+| Request with reasoning text, p50 / p90 | **98.7 / 118.3 ms** | 98.1 / 118.9 ms |
+| All requests, p99 / max | 110.6 / 141.0 ms | 107.3 / 142.6 ms |
+| First request of an episode (median) | 144 ms | 140 ms |
+| Model time per episode (median) | 4.7 s | 4.5 s |
+| Action chunks that arrived late (underflows), of 3600 | 160 | 166 |
+| **Task success** | **22 / 30** | **24 / 30** |
+
+Per task (10 seeds each): count one into opaque box 10/10 and 10/10; in-hand transfer 7/10 and 8/10; turn mug right
+side up 5/10 and 6/10. A reasoning turn's text takes 11 ms and 4.7 ms per verify round (8.7 tokens a round in these
+episodes); the speculative re-sent turn was right for all 170 re-sent observations. Several robots on this card:
+[`docs/fleet_admission.md`](../../docs/fleet_admission.md).
 
 ### Jetson AGX Thor
 
