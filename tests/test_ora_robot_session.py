@@ -213,10 +213,43 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({"server.prepare_ms", "server.decode_ms", "server.turn_ms", "server.resident_tokens"}
                          - set(fields), set())
 
-    def test_video_estimate_without_the_adapter_is_a_value_error(self):
+    def test_without_the_adapter_the_backend_has_no_video_estimate(self):
         backend = ora.OraFlashRtBackend(self.model)        # no adapter: the hello says chat_attachments false
         self.addCleanup(backend.ex.shutdown)
         self.assertIsNone(backend.text_top_k_max)
-        with self.assertRaisesRegex(ValueError, "adapter"):
-            backend.estimate_chat_video({})
+        self.assertIsNone(getattr(backend, "estimate_chat_video", None))      # the official server answers 404
+        host = Mock()
+        host.get.return_value.estimate_chat_video.return_value = {"frames": 4}
+        self.model.dec.max_seq, self.model.max_text = 1000, 100
+        with_adapter = ora.OraFlashRtBackend(self.model, host=host)
+        self.addCleanup(with_adapter.ex.shutdown)
+        self.assertEqual(with_adapter.estimate_chat_video("query"), {"frames": 4})
+        host.get.return_value.estimate_chat_video.assert_called_once_with("query", 1000 - 100 - 4)
+
+    async def test_the_backend_gives_its_text_top_k_limit_to_its_sessions(self):
+        m = self.model
+        m.text_T, m.text_k = 0.1, 10
+        backend = ora.OraFlashRtBackend(m, host=Mock())    # (the adapter: a chat without an observation needs it)
+        self.addCleanup(backend.ex.shutdown)
+        backend.text_top_k_max = 64                        # as serve.py sets it, from the kernel library
+        session = await backend.open_session(SimpleNamespace(prompt="task"))
+        self.assertEqual(session.text_top_k_max, 64)
+        with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+            [e async for e in session.infer(SimpleNamespace(**{**vars(observation()), "text_top_k": 80}))]
+        # a chat without an observation carries its own options
+        chat = SimpleNamespace(observation=None, text_temperature=0.3, text_top_k=80, attachment=None)
+        with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+            [e async for e in session.infer_chat(chat)]
+        self.assertEqual(m.observe.call_count, 0)
+
+    async def test_task_done_as_the_route_is_that_event_alone(self):
+        m = self.model
+        m.observe.side_effect = lambda *a, timing, **k: timing.update(vision_ms=0, prefill_ms=0, route_ms=0) or m.L.done
+        ora.BackendRouteEvent.reset_mock()
+        ora.BackendTaskDoneEvent.reset_mock()
+        events = await self.infer(observation())
+        ora.BackendRouteEvent.assert_not_called()          # the official backends send no route before task done
+        ora.BackendTaskDoneEvent.assert_called_once_with(m.L.done)
+        self.assertEqual(events, [ora.BackendTaskDoneEvent.return_value])
+        m.finish_done.assert_called_once_with()
 

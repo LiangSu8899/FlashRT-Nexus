@@ -137,6 +137,16 @@ class TextDisplay:
         self.shown, self.sent = txt, len(self.ids)
         return out
 
+    def flush(self):
+        """-> the fragment left when the turn ends on an incomplete character (the official backend sends what is
+        left then), or None."""
+        txt = self.L.tok.decode(self.ids, skip_special_tokens=False)
+        if txt == self.shown or not txt.startswith(self.shown):
+            return None
+        out = (tuple(self.ids[self.sent:]), txt[len(self.shown):])
+        self.shown, self.sent = txt, len(self.ids)
+        return out
+
 
 class NotAhead(Exception):
     """A predicted request turned out not to be worth computing ahead (it reasons instead of acting)."""
@@ -288,11 +298,13 @@ class OraProvider:
                 tm["fsq_ms"] = 0.0
             client.physical += 7
             total = (time.perf_counter() - t0) * 1e3
-            timing = dict(prepare_ms=0.0, vision_ms=tm["vision_ms"], prefill_ms=tm["prefill_ms"],
-                          route_ms=tm["route_ms"], action_ms=tm["action_ms"], decode_ms=tm["fsq_ms"],
+            timing = dict(vision_ms=tm["vision_ms"], prefill_ms=tm["prefill_ms"],
+                          route_ms=tm["route_ms"], action_ms=tm["action_ms"],
                           graph_ms=tm["vision_ms"] + tm["prefill_ms"] + tm["route_ms"] + tm["action_ms"],
                           queued_ms=(t_act - t_obs) * 1e3, shared=float(shared), vision_reused=float(reuse),
                           total_ms=total)
+            if res is None:                    # (a shared turn's decode is inside the shared stage: not this turn's)
+                timing["decode_ms"] = tm["fsq_ms"]
             emit("action", tokens=tuple(r.tokens), actions=r.actions, timing=timing)    # out before anything waits
             if res is None:
                 fleet.answered()               # (the stage goes on: the reads below wait for its last rows)
@@ -309,8 +321,7 @@ class OraProvider:
                 yield fleet.unit("tail", IDLE)
                 m.act_finish()
             return "action"
-        if route == L.done:
-            emit("route", action=False, token=route)
+        if route == L.done:               # task done as the route token: that event alone, as the official backends
             emit("done", token=route)
             m.finish_done()
             return "done"
@@ -332,6 +343,9 @@ class OraProvider:
                 rounds += 1
             yield fleet.unit("think_end", TEXT)
             r = m.think_end(timing=tm)
+        piece = show.flush()
+        if piece is not None:
+            emit("text", tokens=piece[0], text=piece[1])
         client.physical += len(r.tokens)
         if self.log_text:
             print(f"{'CHAT' if chat is not None else 'TEXT'}_TURN tokens={len(r.tokens)} cycles={rounds} "

@@ -335,9 +335,42 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
                 await self.infer(a, o)
         self.assertEqual(len(self.m.log), ran)                                  # nothing ran
         e = await self.infer(a, obs(1, text_top_k=64, text_temperature=0.5))    # inside the range: served
-        debug = [x for x in e if x.kind == "BackendDebugEvent"][0].kw["fields"]
-        self.assertIn("server.prepare_ms", debug)
-        self.assertIn("server.decode_ms", debug)
+        self.assertEqual(self.kinds(e), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
+        # an operator's message is checked like an observation, with its frame's options or (no frame) its own
+        ran = len(self.m.log)
+        c = chat(1)
+        c.observation.text_top_k = 80
+        with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+            await self.collect_chat(a, c)
+        own = SimpleNamespace(text="hello", observation=None, attachment=None, enable_thinking=True,
+                              text_temperature=0.3, text_top_k=80)
+        self.b.host = FakeHost()
+        with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+            await self.collect_chat(a, own)
+        self.assertEqual(len(self.m.log), ran)
+
+    async def test_the_debug_fields_report_what_this_backend_measures(self):
+        (a,) = await self.start(lambda s: "action", robots=1, speculate=False)
+        e = await self.infer(a, obs(1))
+        timing, debug = e[1].kw["timing"], e[2].kw["fields"]
+        self.assertEqual(debug["server.decode_ms"], timing["decode_ms"])       # the turn decoded its own action
+        self.assertNotIn("server.prepare_ms", debug)                           # not separated here: not reported
+        self.assertNotIn("prepare_ms", timing)
+        self.assertGreaterEqual(timing["total_ms"], debug["server.turn_ms"])   # from the request's arrival
+
+    async def test_a_held_chunk_reports_the_hold_in_the_servers_time(self):
+        (a,) = await self.start(lambda s: "action", robots=1, speculate=False)
+        a.lease.hold = lambda arrival: 0.03
+        e = await self.infer(a, obs(1))
+        timing = e[1].kw["timing"]
+        self.assertEqual(timing["held_ms"], 30.0)
+        self.assertGreaterEqual(timing["total_ms"], 30.0)
+
+    async def test_task_done_as_the_route_is_that_event_alone(self):
+        (a,) = await self.start(lambda s: "done", robots=1, speculate=False)
+        e = await self.infer(a, obs(1))
+        self.assertEqual(self.kinds(e), ["BackendTaskDoneEvent"])              # no route before it, as the official
+        self.assertEqual(e[0].args, ("done",))
 
     async def test_decode_options_are_the_observations_then_the_common_ones_then_the_servers(self):
         (a,) = await self.start(lambda s: "text" if s["observed"] in (1, 3) else "action", robots=1, speculate=False)
@@ -562,6 +595,9 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((ea[1].kw["timing"]["shared"], eb[1].kw["timing"]["shared"]), (2.0, 2.0))
         self.assertEqual((ea[1].kw["actions"], eb[1].kw["actions"]), (["a"], ["b"]))
         self.assertEqual(self.kinds(ea), ["BackendRouteEvent", "BackendActionResult", "BackendDebugEvent"])
+        for e in (ea, eb):                                  # the shared stage decoded for both: no turn's own time
+            self.assertNotIn("decode_ms", e[1].kw["timing"])
+            self.assertNotIn("server.decode_ms", e[2].kw["fields"])
         await self.infer(a, obs(5))                         # the tail ran before the session's next turn
         self.assertTrue(a.slot["tail"])
 
@@ -779,6 +815,14 @@ class TextDisplayTest(unittest.TestCase):
         self.assertEqual(d.feed([3]), ((3,), "I see"))
         self.assertIsNone(d.feed([8]))                       # half a character: nothing yet
         self.assertEqual(d.feed([9]), ((8, 9), "é"))
+        self.assertIsNone(d.flush())                         # everything was shown
+
+    def test_what_is_left_at_the_end_of_the_turn_is_sent(self):
+        d = self.provider.TextDisplay(self.L)
+        self.assertEqual(d.feed([3]), ((3,), "I see"))
+        self.assertIsNone(d.feed([8, 6]))                    # the turn stops on half a character
+        self.assertEqual(d.flush(), ((8,), "\ufffd"))        # sent as the official backend sends its last delta
+        self.assertIsNone(d.flush())
 
 
 if __name__ == "__main__":

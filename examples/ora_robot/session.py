@@ -308,8 +308,7 @@ class OraFlashRtSession:
             emit(BackendActionResult(token_ids=tuple(r.tokens), actions=r.actions, timing=timing))
             self._debug(emit, r, (used_temp, used_slot), m.sampling_state(), total, reuse, timing)
             return
-        if route == L.done:
-            emit(BackendRouteEvent(Route.TEXT, route))
+        if route == L.done:               # task done as the route token: that event alone, as the official backends
             emit(BackendTaskDoneEvent(route))
             m.finish_done()
             return
@@ -323,6 +322,9 @@ class OraFlashRtSession:
 
         think = m.think_spec if m.drafter is not None else m.think
         r = think(on_tokens=on_tokens, timing=tm, **text_opts)
+        piece = show.flush()
+        if piece is not None:
+            emit(BackendTextDeltaEvent(token_ids=piece[0], text=piece[1]))
         self.physical += len(r.tokens)
         print(f"{'CHAT' if chat is not None else 'TEXT'}_TURN tokens={len(r.tokens)} cycles={tm.get('cycles', 0)} "
               f"text_ms={tm.get('text_ms', 0):.1f} vision_ms={tm['vision_ms']:.1f} prefill_ms={tm['prefill_ms']:.1f} "
@@ -353,10 +355,16 @@ class MediaCapabilities:
     supports_chat_video_sampling = supports_chat_attachments
     supports_assistant_prefill = supports_chat_attachments
 
-    def estimate_chat_video(self, query) -> dict:
-        """An attachment-only video's cost at this server's context (the official server's estimate request)."""
-        if self.host is None:        # (the hello message says so: chat_attachments is false)
-            raise ValueError("native backend: the video estimate needs the checkpoint's adapter")
+    @property
+    def estimate_chat_video(self):
+        """An attachment-only video's cost at this server's context (the official server's estimate request).
+        Without the adapter the backend has no estimate, and the official server answers as for any backend
+        without one (404; the hello message says chat_attachments is false)."""
+        if self.host is None:
+            raise AttributeError("estimate_chat_video")
+        return self._estimate_chat_video
+
+    def _estimate_chat_video(self, query) -> dict:
         m = self.m
         return self.host.get().estimate_chat_video(query, m.dec.max_seq - m.max_text - 4)
 
