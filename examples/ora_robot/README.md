@@ -61,7 +61,7 @@ Everything the official TensorRT-LLM and SGLang backends serve:
 | Chat replies without reasoning | served |
 | Chat with an uploaded image or video, chat without an observation, video sampling controls, the video cost estimate | lowered by the checkpoint's own adapter (`media.py` calls Ora's `prepare_media_chat`, off the worker thread), then appended as the model's `observe_prefix` takes it: media tokens of any size, the training K / V lifetimes of a video's patches |
 | Externally authored plans (`assistant_prefill`) | the observation, then the authored assistant turn appended without decoding |
-| Episodes that declare their own cameras (within `--max-image-tokens`) | served on the model's general vision path (slower than the server's own cameras, which run from the captured graph) |
+| Episodes that declare their own cameras (within `--max-image-tokens`; `0`: only the `--camera` shapes, as the official servers) | served on the model's general vision path (slower than the server's own cameras, which run from the captured graph) |
 | Action-turn overrides (`minimum_action_turns`) | not served, as by the official backends |
 
 With several robots a chat message or an authored plan is a turn of its robot's episode that answers no chunk
@@ -98,10 +98,15 @@ The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-u
   `--max-context-tokens`, `--max-text-tokens` (the most tokens of one reasoning turn or chat reply, 2048).
 
 At the limits: an episode that outgrows `--max-context-tokens` ends with the error `token_limit: context full`
-(nothing is written by the turn that does not fit); a text turn that reaches `--max-text-tokens` without ending ends
-with `text turn exceeded max_text_tokens`. Both close the session, as every backend error does on the official
-server. The debug fields are the official TensorRT-LLM backend's names (`server.*` with `prepare_ms`, `decode_ms`,
-`turn_ms`, the token counts; `anti_stall.*`). A chat reply leaves the action sampling as the action turns left it.
+(nothing is written by the turn that does not fit); a text turn that reaches `--max-text-tokens` ends with
+`text turn exceeded max_text_tokens` (decoded with the drafter, also a turn whose closing round is the one that
+reaches it). Both close the session, as every backend error does on the official server. Task done as the route
+token is the task-done event alone, with no route message before it, as the official backends send it. The debug
+fields are the official TensorRT-LLM backend's names (`server.*` with `prepare_ms`, `decode_ms`, `turn_ms`, the
+token counts; `anti_stall.*`). With several robots `prepare_ms` is not reported and `decode_ms` only by a turn that
+decoded its own action (a shared stage decodes for all its turns), and `timing.total_ms` runs from the request's
+arrival to its chunk: the wait behind the other robots' stages and the phase hold are in it. A chat reply leaves the
+action sampling as the action turns left it.
 
 `python protocol_probe.py --url ws://127.0.0.1:23171` walks a running server through the table above.
 
