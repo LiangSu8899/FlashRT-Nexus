@@ -242,6 +242,28 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
             [e async for e in session.infer_chat(chat)]
         self.assertEqual(m.observe.call_count, 0)
 
+    async def test_the_last_fragment_of_a_text_turn(self):
+        """A turn that ends on half a character sends what is left, as the official backend does; a turn that ends
+        the task sends nothing after its text."""
+        m = self.model
+        m.L.think, m.L.im_end = "think", "end"
+        m.L.tok.decode.side_effect = lambda ids, skip_special_tokens: "".join("\ufffd" if i == 9 else "x" for i in ids)
+
+        def think(on_tokens, timing, **options):
+            on_tokens([1, 9])                              # a character, then half of one
+            return SimpleNamespace(tokens=[1, 9], route=self.route)
+
+        m.think.side_effect = think
+        m.observe.side_effect = lambda *a, timing, **k: timing.update(vision_ms=0, prefill_ms=0, route_ms=0) or "text"
+        for self.route, deltas in (("text", [((1,), "x"), ((9,), "\ufffd")]), ("done", [((1,), "x")])):
+            ora.BackendTextDeltaEvent.reset_mock()
+            ora.BackendTaskDoneEvent.reset_mock()
+            await self.session.reset()
+            await self.infer(observation())                # (the first turn of an episode is a text turn)
+            sent = [(c.kwargs["token_ids"], c.kwargs["text"]) for c in ora.BackendTextDeltaEvent.call_args_list]
+            self.assertEqual(sent, deltas)                 # every fragment with its tokens (the official class's rule)
+            self.assertEqual(ora.BackendTaskDoneEvent.call_count, self.route == "done")
+
     async def test_task_done_as_the_route_is_that_event_alone(self):
         m = self.model
         m.observe.side_effect = lambda *a, timing, **k: timing.update(vision_ms=0, prefill_ms=0, route_ms=0) or m.L.done
