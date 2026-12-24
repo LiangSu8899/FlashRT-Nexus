@@ -154,6 +154,17 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((args, kw["text"], kw["reply"]), ((None, None), "and then?", "direct"))
         self.assertIsNone(self.session.last_text)            # no frame is expected again after a chat
 
+    async def test_a_chat_reply_leaves_the_action_sampling(self):
+        chat = SimpleNamespace(text="what now?", observation=observation(5), attachment=None, enable_thinking=True)
+        o = observation()
+        o.action_temperature = 0.6                           # the client's own base, other than the server's
+        await self.infer(o)
+        await asyncio.get_running_loop().run_in_executor(self.session.ex, lambda: None)
+        before = self.model.set_action_sampling.call_count
+        [e async for e in self.session.infer_chat(chat)]
+        # a reply samples no action; setting the server's base here would restart the adaptive temperature
+        self.assertEqual(self.model.set_action_sampling.call_count, before)
+
     async def test_text_options_and_proprioception(self):
         o = observation()
         o.temperature, o.top_k, o.text_temperature, o.proprioception_enabled = 0.3, 7, 0.1, False
@@ -174,3 +185,38 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         await self.infer(observation(2))
         self.model.restore.assert_called_once_with("before")
         self.assertEqual(self.model.act.call_count, 2)
+
+    async def test_text_top_k_outside_the_sampler_is_refused_where_it_arrives(self):
+        m, s = self.model, self.session
+        m.text_T, m.text_k = 0.1, 10                       # the server's own text sampling
+        s.text_top_k_max = 64                              # serve.py reads it from the kernel library
+        ns = lambda **kw: SimpleNamespace(**{**vars(observation()), **kw})
+        for o in (ns(text_top_k=80), ns(text_top_k=0), ns(top_k=100), ns(top_k=65, temperature=0.5),
+                  ns(text_top_k=65, text_temperature=0.3)):
+            with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+                await self.infer(o)
+        chat = SimpleNamespace(observation=ns(text_top_k=80), text_temperature=None, text_top_k=None)
+        with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+            [e async for e in s.infer_chat(chat)]
+        self.assertEqual(m.observe.call_count, 0)          # refused before the turn: nothing ran
+        # served: inside the range; greedy text does not look at top-k; a backend without a limit checks nothing
+        for T, k in ((None, 64), (None, 1), (0.0, 80), (0.0, 0), (0.7, None)):
+            ora.check_text_top_k(m, 64, T, k)
+        m.text_T = 0.0
+        ora.check_text_top_k(m, 64, None, 500)
+        ora.check_text_top_k(m, None, 0.5, 500)
+
+    async def test_debug_fields_carry_the_prepare_and_decode_times(self):
+        await self.infer(observation())
+        await self.infer(observation(2))
+        fields = ora.BackendDebugEvent.call_args.kwargs["fields"]
+        self.assertEqual({"server.prepare_ms", "server.decode_ms", "server.turn_ms", "server.resident_tokens"}
+                         - set(fields), set())
+
+    def test_video_estimate_without_the_adapter_is_a_value_error(self):
+        backend = ora.OraFlashRtBackend(self.model)        # no adapter: the hello says chat_attachments false
+        self.addCleanup(backend.ex.shutdown)
+        self.assertIsNone(backend.text_top_k_max)
+        with self.assertRaisesRegex(ValueError, "adapter"):
+            backend.estimate_chat_video({})
+

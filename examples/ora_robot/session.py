@@ -41,10 +41,12 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
 
 if __package__:
     from .media import media_tokens
-    from .provider import TextDisplay, VisionCandidate, model_request, same_request
+    from .provider import (TextDisplay, VisionCandidate, check_text_top_k, model_request, request_text_options,
+                           same_request)
 else:   # run as a file
     from media import media_tokens
-    from provider import TextDisplay, VisionCandidate, model_request, same_request
+    from provider import (TextDisplay, VisionCandidate, check_text_top_k, model_request, request_text_options,
+                          same_request)
 
 _LOG = logging.getLogger(__name__)
 _DONE = object()
@@ -81,8 +83,9 @@ def _own_k(m, req: dict) -> dict:
 
 class OraFlashRtSession:
     def __init__(self, model, context: EpisodeContext, executor: cf.ThreadPoolExecutor, speculate: bool = True,
-                 host=None):
+                 host=None, text_top_k_max=None):
         self.m, self.ctx, self.ex, self.host = model, context, executor, host
+        self.text_top_k_max = text_top_k_max
         self.vision = VisionCandidate()
         self.physical = 0
         self.closed = False
@@ -108,6 +111,7 @@ class OraFlashRtSession:
         await fut   # re-raise worker failures
 
     async def infer(self, observation: StreamingObservation):
+        check_text_top_k(self.m, self.text_top_k_max, *request_text_options(observation))
         async for ev in self._events(self._turn, observation, None):
             yield ev
         self._predict_next()
@@ -116,6 +120,7 @@ class OraFlashRtSession:
         if _is_media(chat) and self.host is None:
             raise ValueError("native backend: chat attachments and chat without an observation need the "
                              "checkpoint's adapter (serve.py gives the backend one)")
+        check_text_top_k(self.m, self.text_top_k_max, *request_text_options(chat.observation, chat))
         async for ev in self._events(self._turn, chat.observation, chat):
             yield ev
         self._predict_next()
@@ -233,13 +238,14 @@ class OraFlashRtSession:
                       action_ms=tm["action_ms"], decode_ms=tm["fsq_ms"], speculated_ms=spec_ms, speculative=1.0,
                       graph_ms=0.0, vision_reused=1.0, total_ms=0.0)
         emit(BackendActionResult(token_ids=tuple(r.tokens), actions=r.actions, timing=timing))
-        self._debug(emit, r, used, nxt, 0.0, True)
+        self._debug(emit, r, used, nxt, 0.0, True, timing)
         return True
 
-    def _debug(self, emit, r, used, nxt, total, reused):
+    def _debug(self, emit, r, used, nxt, total, reused, timing):
         m = self.m
         emit(BackendDebugEvent(fields={
             "server.action_inference_ms": total, "server.turn_ms": total,
+            "server.prepare_ms": timing["prepare_ms"], "server.decode_ms": timing["decode_ms"],
             "server.resident_tokens": int(m.preserved_len), "server.physical_tokens": int(self.physical),
             "server.action_tokens": len(r.tokens), "server.vision_reused": reused,
             "server.speculative_hits": self.counts["spec_hits"], "server.speculative_misses": self.counts["spec_misses"],
@@ -258,7 +264,8 @@ class OraFlashRtSession:
                        text_top_k=getattr(chat, "text_top_k", None))
         else:
             req = model_request(obs, self.ctx)
-        m.set_action_sampling(m.t_base0 if req["action_temperature"] is None else req["action_temperature"], None)
+        if chat is None:        # a chat reply samples no action: the adaptive temperature stays where the turns left it
+            m.set_action_sampling(m.t_base0 if req["action_temperature"] is None else req["action_temperature"], None)
         text_opts = {}
         if req["text_temperature"] is not None or req["text_top_k"] is not None or chat is not None:
             text_opts = dict(temperature=req["text_temperature"], top_k=req["text_top_k"], keep_done=chat is None)
@@ -299,7 +306,7 @@ class OraFlashRtSession:
                           graph_ms=tm["vision_ms"] + tm["prefill_ms"] + tm["route_ms"] + tm["action_ms"],
                           vision_reused=float(reuse), total_ms=total)
             emit(BackendActionResult(token_ids=tuple(r.tokens), actions=r.actions, timing=timing))
-            self._debug(emit, r, (used_temp, used_slot), m.sampling_state(), total, reuse)
+            self._debug(emit, r, (used_temp, used_slot), m.sampling_state(), total, reuse, timing)
             return
         if route == L.done:
             emit(BackendRouteEvent(Route.TEXT, route))
@@ -337,6 +344,9 @@ class MediaCapabilities:
     supports_proprioception_options = True    # the state text left out, or with the training noise
     supports_chat_reasoning_override = True   # a chat reply without reasoning
     host = None
+    # text top-k at a temperature: 1 .. this (the program's sampler; serve.py reads it from the kernel library).
+    # The hello message carries it, and a request outside it is refused where it arrives (provider.check_text_top_k)
+    text_top_k_max = None
 
     supports_chat_attachments = property(lambda self: self.host is not None)   # uploads, chat without an observation
     supports_chat_attachments_with_observation = supports_chat_attachments
@@ -345,6 +355,8 @@ class MediaCapabilities:
 
     def estimate_chat_video(self, query) -> dict:
         """An attachment-only video's cost at this server's context (the official server's estimate request)."""
+        if self.host is None:        # (the hello message says so: chat_attachments is false)
+            raise ValueError("native backend: the video estimate needs the checkpoint's adapter")
         m = self.m
         return self.host.get().estimate_chat_video(query, m.dec.max_seq - m.max_text - 4)
 
@@ -364,4 +376,5 @@ class OraFlashRtBackend(MediaCapabilities):
 
     async def open_session(self, context: EpisodeContext) -> OraFlashRtSession:
         return await asyncio.get_running_loop().run_in_executor(
-            self.ex, lambda: OraFlashRtSession(self.m, context, self.ex, self.speculate, self.host))
+            self.ex, lambda: OraFlashRtSession(self.m, context, self.ex, self.speculate, self.host,
+                                                             self.text_top_k_max))
