@@ -41,7 +41,14 @@ class Ev:
 
 
 def _event(kind):
-    return type(kind, (Ev,), {"__init__": lambda self, *a, **k: Ev.__init__(self, kind, a, k)})
+    """A stand-in for an official event class, with the checks of the official one that a backend can fail."""
+    def init(self, *a, **k):
+        if kind in ("BackendTextDeltaEvent", "BackendActionResult") and not k.get("token_ids", a[0] if a else ()):
+            raise ValueError(f"{kind}: token_ids must be non-empty")
+        if kind == "BackendActionResult" and any(not (0 <= v < float("inf")) for v in k["timing"].values()):
+            raise ValueError("timing values must be finite and non-negative")
+        Ev.__init__(self, kind, a, k)
+    return type(kind, (Ev,), {"__init__": init})
 
 
 def load():
@@ -365,6 +372,26 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
         timing = e[1].kw["timing"]
         self.assertEqual(timing["held_ms"], 30.0)
         self.assertGreaterEqual(timing["total_ms"], 30.0)
+
+    async def test_the_last_fragment_of_a_text_turn(self):
+        """A turn that ends on half a character sends what is left, with its token, as the official backend does;
+        a turn that ends the task sends nothing after its text."""
+        (a,) = await self.start(lambda s: "text", robots=1, speculate=False)
+        m = self.m
+        m.L.tok = SimpleNamespace(decode=lambda ids, skip_special_tokens: "".join("\ufffd" if i == 9 else "x" for i in ids))
+        m.think_done = lambda: m.active["rounds"] >= 1
+
+        def one_round():                                    # a character and half of the next, in one round
+            m.active["rounds"] += 1
+            return [1, 9]
+        m.think_round = one_round
+        for route, fragments in (("text", [((1,), "x"), ((9,), "\ufffd")]), ("done", [((1,), "x")])):
+            m.think_end = lambda timing, route=route: SimpleNamespace(tokens=[1, 9], route=route)
+            e = await self.infer(a, obs(1))
+            sent = [(x.kw["tokens"] if "tokens" in x.kw else x.kw["token_ids"], x.kw["text"])
+                    for x in e if x.kind == "BackendTextDeltaEvent"]
+            self.assertEqual(sent, fragments)
+            self.assertEqual(self.kinds(e)[-1], "BackendTaskDoneEvent" if route == "done" else "BackendTextDeltaEvent")
 
     async def test_task_done_as_the_route_is_that_event_alone(self):
         (a,) = await self.start(lambda s: "done", robots=1, speculate=False)
@@ -796,7 +823,8 @@ class TextDisplayTest(unittest.TestCase):
 
     def setUp(self):
         self.provider = provider
-        words = {1: "<think>", 2: "\n", 3: "I see", 4: " a mug", 5: "</think>", 6: "<|im_end|>", 8: "\ufffd", 9: "é"}
+        words = {1: "<think>", 2: "\n", 3: "I see", 4: " a mug", 5: "</think>", 6: "<|im_end|>", 8: "\ufffd", 9: "é",
+                 10: " \ufffd"}                              # 10: a space and the first bytes of a character
 
         def decode(ids, skip_special_tokens):
             out = "".join(words[i] for i in ids)
@@ -822,6 +850,25 @@ class TextDisplayTest(unittest.TestCase):
         self.assertEqual(d.feed([3]), ((3,), "I see"))
         self.assertIsNone(d.feed([8, 6]))                    # the turn stops on half a character
         self.assertEqual(d.flush(), ((8,), "\ufffd"))        # sent as the official backend sends its last delta
+        self.assertIsNone(d.flush())
+
+    def test_half_a_character_keeps_its_token_when_it_comes_with_whole_ones(self):
+        """Tokens arrive a verify round at a time. The fragments are those of tokens that arrive singly (the
+        official backend's): the token of half a character goes with the character, or with the last fragment."""
+        d = self.provider.TextDisplay(self.L)
+        self.assertEqual(d.feed([3, 4, 8]), ((3, 4), "I see a mug"))     # not (3, 4, 8): 8 shows nothing yet
+        self.assertEqual(d.feed([9, 2]), ((8, 9, 2), "é\n"))
+        d = self.provider.TextDisplay(self.L)
+        self.assertEqual(d.feed([3, 8]), ((3,), "I see"))
+        self.assertEqual(d.flush(), ((8,), "\ufffd"))                    # a fragment has its tokens: never ((), ...)
+        d = self.provider.TextDisplay(self.L)
+        self.assertEqual(d.feed([3, 8, 8]), ((3,), "I see"))             # two halves in a row
+        self.assertEqual(d.flush(), ((8, 8), "\ufffd\ufffd"))
+        # A token with whole text and half a character, at the end of a turn: its text went out with it, and the
+        # half has no token left to go with. (The official backend builds a delta without tokens there, which its
+        # event class refuses.)
+        d = self.provider.TextDisplay(self.L)
+        self.assertEqual(d.feed([3, 10]), ((3, 10), "I see "))
         self.assertIsNone(d.flush())
 
 

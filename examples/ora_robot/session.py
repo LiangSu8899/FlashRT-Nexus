@@ -322,7 +322,7 @@ class OraFlashRtSession:
 
         think = m.think_spec if m.drafter is not None else m.think
         r = think(on_tokens=on_tokens, timing=tm, **text_opts)
-        piece = show.flush()
+        piece = show.flush() if r.route != "done" else None      # (nothing follows the text of a turn that ends the task)
         if piece is not None:
             emit(BackendTextDeltaEvent(token_ids=piece[0], text=piece[1]))
         self.physical += len(r.tokens)

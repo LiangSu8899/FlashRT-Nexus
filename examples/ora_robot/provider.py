@@ -130,18 +130,24 @@ class TextDisplay:
                 self.stopped = True
                 continue
             self.ids.append(t)
-        txt = self.L.tok.decode(self.ids, skip_special_tokens=False).rstrip("\ufffd")
+        decode = self.L.tok.decode
+        whole = decode(self.ids, skip_special_tokens=False)
+        txt = whole.rstrip("\ufffd")
         if txt == self.shown or not txt.startswith(self.shown):
             return None
-        out = (tuple(self.ids[self.sent:]), txt[len(self.shown):])
-        self.shown, self.sent = txt, len(self.ids)
+        upto = len(self.ids)
+        if txt != whole:     # the tail is half a character: its tokens wait for the rest, as when tokens come singly
+            while upto - 1 > self.sent and decode(self.ids[:upto - 1], skip_special_tokens=False).rstrip("\ufffd") == txt:
+                upto -= 1
+        out = (tuple(self.ids[self.sent:upto]), txt[len(self.shown):])
+        self.shown, self.sent = txt, upto
         return out
 
     def flush(self):
         """-> the fragment left when the turn ends on an incomplete character (the official backend sends what is
-        left then), or None."""
+        left then, except after a turn that ended the task), or None. A fragment always has its tokens."""
         txt = self.L.tok.decode(self.ids, skip_special_tokens=False)
-        if txt == self.shown or not txt.startswith(self.shown):
+        if self.sent == len(self.ids) or txt == self.shown or not txt.startswith(self.shown):
             return None
         out = (tuple(self.ids[self.sent:]), txt[len(self.shown):])
         self.shown, self.sent = txt, len(self.ids)
@@ -343,7 +349,7 @@ class OraProvider:
                 rounds += 1
             yield fleet.unit("think_end", TEXT)
             r = m.think_end(timing=tm)
-        piece = show.flush()
+        piece = show.flush() if r.route != "done" else None      # (nothing follows the text of a turn that ends the task)
         if piece is not None:
             emit("text", tokens=piece[0], text=piece[1])
         client.physical += len(r.tokens)
