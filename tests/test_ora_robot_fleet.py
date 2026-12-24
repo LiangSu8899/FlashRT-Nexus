@@ -325,6 +325,20 @@ class FleetTest(unittest.IsolatedAsyncioTestCase):
     async def collect_chat(session, c):
         return [x async for x in session.infer_chat(c)]
 
+    async def test_text_top_k_outside_the_sampler_is_refused_where_it_arrives(self):
+        (a,) = await self.start(lambda s: "action", robots=1, speculate=False)
+        self.m.text_T, self.m.text_k = 0.1, 10
+        self.b.text_top_k_max = 64
+        ran = len(self.m.log)
+        for o in (obs(1, text_top_k=80), obs(1, top_k=0), obs(1, top_k=100, temperature=0.5)):
+            with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+                await self.infer(a, o)
+        self.assertEqual(len(self.m.log), ran)                                  # nothing ran
+        e = await self.infer(a, obs(1, text_top_k=64, text_temperature=0.5))    # inside the range: served
+        debug = [x for x in e if x.kind == "BackendDebugEvent"][0].kw["fields"]
+        self.assertIn("server.prepare_ms", debug)
+        self.assertIn("server.decode_ms", debug)
+
     async def test_decode_options_are_the_observations_then_the_common_ones_then_the_servers(self):
         (a,) = await self.start(lambda s: "text" if s["observed"] in (1, 3) else "action", robots=1, speculate=False)
         await self.infer(a, obs(1))                                             # nothing given: the server's

@@ -30,10 +30,10 @@ from flashrt_nexus.fleet import Fleet
 from flashrt_nexus.stage_scheduler import Cancelled, DeadlinePolicy
 
 if __package__:
-    from .provider import NotAhead, OraClient, OraProvider, model_request
+    from .provider import NotAhead, OraClient, OraProvider, check_text_top_k, model_request, request_text_options
     from .session import MediaCapabilities, _is_media, _noised, _same_observation
 else:   # run as a file
-    from provider import NotAhead, OraClient, OraProvider, model_request
+    from provider import NotAhead, OraClient, OraProvider, check_text_top_k, model_request, request_text_options
     from session import MediaCapabilities, _is_media, _noised, _same_observation
 
 _DONE = object()
@@ -62,6 +62,7 @@ class OraFleetSession:
     # ------------------------------------------------------------------------------------------ official protocol
     async def infer(self, observation: StreamingObservation):
         b, lease, sched = self.b, self.lease, self.b.sched
+        check_text_top_k(b.m, b.text_top_k_max, *request_text_options(observation))
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
         emit = lambda ev: loop.call_soon_threadsafe(q.put_nowait, ev)
@@ -107,6 +108,7 @@ class OraFleetSession:
         if media and b.host is None:
             raise ValueError("native backend: chat attachments and chat without an observation need the "
                              "checkpoint's adapter (serve.py gives the backend one)")
+        check_text_top_k(b.m, b.text_top_k_max, *request_text_options(chat.observation, chat))
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
         emit = lambda ev: loop.call_soon_threadsafe(q.put_nowait, ev)
@@ -190,12 +192,15 @@ class OraFleetSession:
                 t = dict(prepare_ms=0.0, vision_ms=t["vision_ms"], prefill_ms=t["prefill_ms"], route_ms=t["route_ms"],
                          action_ms=t["action_ms"], decode_ms=t["decode_ms"], speculated_ms=t["total_ms"],
                          speculative=1.0, graph_ms=0.0, vision_reused=1.0, total_ms=0.0)
+            self._action_timing = t
             emit(BackendActionResult(token_ids=f["tokens"], actions=f["actions"], timing=dict(t)))
         elif kind == "debug":
             d, st = f, self.b.sched.stats
             total = 0.0 if predicted else d["total_ms"]
+            t = getattr(self, "_action_timing", None) or {}      # this turn's action chunk went out just before
             emit(BackendDebugEvent(fields={
                 "server.action_inference_ms": total, "server.turn_ms": total,
+                "server.prepare_ms": t.get("prepare_ms", 0.0), "server.decode_ms": t.get("decode_ms", 0.0),
                 "server.resident_tokens": d["resident"], "server.physical_tokens": d["physical"],
                 "server.action_tokens": d["tokens"], "server.vision_reused": True if predicted else d["reused"],
                 "server.session_switches": st["switches"], "server.deferred_units": st["deferred"],

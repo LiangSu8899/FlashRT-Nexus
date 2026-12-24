@@ -55,7 +55,7 @@ Everything the official TensorRT-LLM and SGLang backends serve:
 |---|---|
 | Observations, routes, reasoning text, action chunks, task done, debug fields | served |
 | Decode options per observation (`temperature` / `top_k`, `text_*`, `action_*`) | resolved as the official backends do (the field of its kind, else the common one, else the server's). An action top-k other than the server's is that turn's own: its action slots run eagerly and are not shared with other robots |
-| Reasoning text at a temperature | the program samples (top-k 1 to 64); with the drafter each verify round is speculative sampling against its drafts, so the text is distributed as the target's own samples |
+| Reasoning text at a temperature | the program samples (top-k 1 to 64); with the drafter each verify round is speculative sampling against its drafts, so the text is distributed as the target's own samples. The hello message says `text_top_k_max: 64`; a request with another top-k at a temperature (0, which is no top-k for the official backends, or more than 64, in `text_top_k` or the common `top_k`) is refused where it arrives, before its turn starts |
 | Proprioception options | the turn without its state text; the training noise by the official function |
 | Operator chat on an observation (`user_chat`) | the reply is forced through the text route and never holds task-done; the first message of a chat stands on its frame, the following ones are text alone until an action turn; the message's frame is expected again afterwards and its turn computed ahead |
 | Chat replies without reasoning | served |
@@ -95,7 +95,13 @@ The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-u
 - `--no-speculate`: no speculative re-sent turn;
 - `--serial-jpeg`: the official one-after-another decode;
 - `--action-temperature`, `--action-top-k`, `--text-temperature` (0: greedy text), `--text-top-k`,
-  `--max-context-tokens`.
+  `--max-context-tokens`, `--max-text-tokens` (the most tokens of one reasoning turn or chat reply, 2048).
+
+At the limits: an episode that outgrows `--max-context-tokens` ends with the error `token_limit: context full`
+(nothing is written by the turn that does not fit); a text turn that reaches `--max-text-tokens` without ending ends
+with `text turn exceeded max_text_tokens`. Both close the session, as every backend error does on the official
+server. The debug fields are the official TensorRT-LLM backend's names (`server.*` with `prepare_ms`, `decode_ms`,
+`turn_ms`, the token counts; `anti_stall.*`). A chat reply leaves the action sampling as the action turns left it.
 
 `python protocol_probe.py --url ws://127.0.0.1:23171` walks a running server through the table above.
 

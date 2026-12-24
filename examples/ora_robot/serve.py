@@ -28,6 +28,7 @@ from ora.data.robots import get_robot_config  # noqa: E402
 from ora.inference.streaming import StreamingInferenceServer, StreamingServerCfg  # noqa: E402
 from ora.inference.streaming.startup_warmup import DEFAULT_WARMUP_PROMPT, warm_up_backend  # noqa: E402
 
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy  # noqa: E402
 from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
 
 if __package__:
@@ -105,6 +106,8 @@ def main():
     ap.add_argument("--port", type=int, default=23171)
     ap.add_argument("--max-context-tokens", type=int, default=16384)
     ap.add_argument("--max-image-tokens", type=int, default=4096, help="episodes may declare cameras within this")
+    ap.add_argument("--max-text-tokens", type=int, default=2048,
+                    help="the most tokens of one reasoning turn or chat reply (the official servers' flag)")
     ap.add_argument("--action-temperature", type=float, default=0.05)
     ap.add_argument("--action-top-k", type=int, default=25)
     ap.add_argument("--text-temperature", type=float, default=0.0,
@@ -135,8 +138,11 @@ def main():
         keys.append(k)
         shapes.append((h, w, 3))
     t0 = time.perf_counter()
+    if not 0 < a.max_text_tokens < a.max_context_tokens:
+        raise ValueError("--max-text-tokens must be positive and below --max-context-tokens")
     model = ora_model(a.policy, a.drafter, camera_shapes=[s[:2] for s in shapes], max_seq=a.max_context_tokens,
-                      action_temperature=a.action_temperature, action_top_k=a.action_top_k)
+                      action_temperature=a.action_temperature, action_top_k=a.action_top_k,
+                      max_text_tokens=a.max_text_tokens)
     if tuple(keys) != model.L.CAMERAS:
         raise ValueError(f"cameras must be {model.L.CAMERAS} in this order")
     model.set_text_sampling(a.text_temperature, a.text_top_k)       # an observation's own options override these
@@ -149,6 +155,9 @@ def main():
     backend = (OraFleetBackend(model, robots=a.robots, budget_ms=a.budget_ms, phase_hold_ms=a.phase_hold_ms,
                                speculate=not a.no_speculate, batch=not a.no_batch, host=host) if fleet
                else OraFlashRtBackend(model, speculate=not a.no_speculate, host=host))
+    # the program's text sampler takes the top 1..k tokens up to this k: the hello message says so, and a request
+    # outside it is refused where it arrives
+    backend.text_top_k_max = int(hy.lib().frt_hy_text_sample_max_k())
 
     def adapter():   # the checkpoint's adapter (media chats, authored plans), loaded while the model warms up
         try:

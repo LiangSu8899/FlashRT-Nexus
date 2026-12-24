@@ -71,6 +71,29 @@ def decode_options(obs) -> dict:
                 action_top_k=pick(g("action_top_k"), g("top_k")))
 
 
+def check_text_top_k(m, limit, text_temperature, text_top_k):
+    """A request's text sampling against what the program samples with: the top 1 .. limit tokens at a temperature
+    (limit: the backend's text_top_k_max, the hello message's field of that name; None: nothing to check). Raised
+    where the request arrives, before its turn starts: the program refuses such a value only when the next text
+    turn begins, after the route was sent and action turns were served with it."""
+    if limit is None:
+        return
+    T = getattr(m, "text_T", 0.0) if text_temperature is None else float(text_temperature)
+    k = getattr(m, "text_k", 1) if text_top_k is None else int(text_top_k)
+    if T > 0 and not 1 <= k <= limit:
+        raise ValueError(f"text_top_k {k} at text temperature {T:g}: this server samples text from the top 1 to "
+                         f"{limit} tokens (text_top_k_max in its hello message)")
+
+
+def request_text_options(obs, chat=None) -> tuple:
+    """(text temperature, text top-k) a request asks for: an observation's own fields, else the common ones; a chat
+    without an observation carries its own."""
+    if obs is None:
+        return getattr(chat, "text_temperature", None), getattr(chat, "text_top_k", None)
+    o = decode_options(obs)
+    return o["text_temperature"], o["text_top_k"]
+
+
 def model_request(obs, context=None) -> dict:
     """What the model is given for an observation: frames, the state (None with proprioception off; with the
     training noise when the observation asks for it, the official function) and the decode options."""
@@ -215,7 +238,8 @@ class OraProvider:
         observation without decoding."""
         m, L = self.m, self.m.L
         t0 = time.perf_counter()
-        m.set_action_sampling(m.t_base0 if action_temperature is None else action_temperature, None)
+        if chat is None:        # a chat reply samples no action: the adaptive temperature stays where the turns left it
+            m.set_action_sampling(m.t_base0 if action_temperature is None else action_temperature, None)
         own_k = action_top_k if action_top_k not in (None, getattr(m, "k_action", None)) else None
         text_opts = {}
         if text_temperature is not None or text_top_k is not None or chat is not None:
