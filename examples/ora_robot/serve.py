@@ -29,6 +29,7 @@ from ora.data.robots import get_robot_config  # noqa: E402
 from ora.inference.streaming import StreamingInferenceServer, StreamingServerCfg  # noqa: E402
 from ora.inference.streaming.startup_warmup import DEFAULT_WARMUP_PROMPT, warm_up_backend  # noqa: E402
 
+from flash_rt.hardware.blackwell import hybrid_sm120 as hy  # noqa: E402
 from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
 
 if __package__:
@@ -200,7 +201,10 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=23171)
     ap.add_argument("--max-context-tokens", type=int, default=16384)
-    ap.add_argument("--max-image-tokens", type=int, default=4096, help="episodes may declare cameras within this")
+    ap.add_argument("--max-image-tokens", type=int, default=4096,
+                    help="episodes may declare cameras within this; 0 keeps the exact --camera contract")
+    ap.add_argument("--max-text-tokens", type=int, default=2048,
+                    help="the most tokens of one reasoning turn or chat reply (the official servers' flag)")
     ap.add_argument("--action-temperature", type=float, default=0.05)
     ap.add_argument("--action-top-k", type=int, default=25)
     ap.add_argument("--text-temperature", type=float, default=0.0,
@@ -239,6 +243,8 @@ def main():
         keys.append(k)
         shapes.append((h, w, 3))
     t0 = time.perf_counter()
+    if not 0 < a.max_text_tokens < a.max_context_tokens:
+        raise ValueError("--max-text-tokens must be positive and below --max-context-tokens")
     more, share_obs = {}, False
     if a.robots > 1 and not a.no_batch and a.batch_observe != "off":
         from flash_rt.models.ora.layout import OraLayout
@@ -249,13 +255,20 @@ def main():
             # card that does not share them the model is the one a single robot gets
             more["max_turn_rows"] = min(a.robots, 4) * program.turn_rows_for(OraLayout(a.policy), [s[:2] for s in shapes])
     model = ora_model(a.policy, a.drafter, camera_shapes=[s[:2] for s in shapes], max_seq=a.max_context_tokens,
-                      action_temperature=a.action_temperature, action_top_k=a.action_top_k, **more)
+                      action_temperature=a.action_temperature, action_top_k=a.action_top_k,
+                      max_text_tokens=a.max_text_tokens, **more)
     if tuple(keys) != model.L.CAMERAS:
         raise ValueError(f"cameras must be {model.L.CAMERAS} in this order")
     model.set_text_sampling(a.text_temperature, a.text_top_k)       # an observation's own options override these
     robot = get_robot_config(a.embodiment_id)
     norm_stats = NormStatsRegistry.from_json(str(a.policy / "norm_stats.json")).get(a.embodiment_id)
     cfg = json.loads((a.policy / "ora_config.json").read_text())
+    # the rows of an action chunk: the tokenizer's emitted horizon, where the official servers read it
+    act = json.loads((a.policy / "action_config.json").read_text())
+    horizon = int(act.get("emitted_action_horizon", act["action_horizon"]))
+    if horizon != model.L.horizon:
+        raise ValueError(f"this checkpoint emits {horizon} of its {model.L.horizon} action rows; the program serves "
+                         f"checkpoints that emit all of them")
     fleet = a.fleet or a.robots > 1
     # the checkpoint's own adapter for chats with media and authored plans, built when the first one comes
     host = LazyHost(a.policy, keys, a.embodiment_id)
@@ -263,6 +276,9 @@ def main():
                                speculate=not a.no_speculate, batch=not a.no_batch, batch_observe=share_obs,
                                host=host) if fleet
                else OraFlashRtBackend(model, speculate=not a.no_speculate, host=host))
+    # the program's text sampler takes the top 1..k tokens up to this k: the hello message says so, and a request
+    # outside it is refused where it arrives
+    backend.text_top_k_max = int(hy.lib().frt_hy_text_sample_max_k())
 
     def adapter():   # the checkpoint's adapter (media chats, authored plans), loaded while the model warms up
         try:
@@ -299,10 +315,11 @@ def main():
             checkpoint_sha256=_sha256(a.policy / "model.safetensors"),
             config_sha256=_sha256(a.policy / "ora_config.json"),
             camera_keys=tuple(keys), camera_shapes=tuple(shapes), state_dim=robot.state.dim,
-            action_space_id=a.embodiment_id, action_horizon=int(cfg.get("emitted_action_horizon", 5)),
+            action_space_id=a.embodiment_id, action_horizon=horizon,
             action_dim=robot.action.dim, replan_stride=int(cfg["trained_replan_stride"]),
             action_start_offset_steps=int(cfg["trained_action_start_offset_steps"]),
-            max_context_tokens=a.max_context_tokens, host=a.host, port=a.port, max_image_tokens=a.max_image_tokens),
+            max_context_tokens=a.max_context_tokens, host=a.host, port=a.port,
+            max_image_tokens=a.max_image_tokens or None),
         image_tokens=image_tokens, warm_cameras=warm)
     if fleet:
         server._session_slot = asyncio.BoundedSemaphore(a.robots)   # the official server admits one episode

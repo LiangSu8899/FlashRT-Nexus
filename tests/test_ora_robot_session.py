@@ -154,6 +154,17 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((args, kw["text"], kw["reply"]), ((None, None), "and then?", "direct"))
         self.assertIsNone(self.session.last_text)            # no frame is expected again after a chat
 
+    async def test_a_chat_reply_leaves_the_action_sampling(self):
+        chat = SimpleNamespace(text="what now?", observation=observation(5), attachment=None, enable_thinking=True)
+        o = observation()
+        o.action_temperature = 0.6                           # the client's own base, other than the server's
+        await self.infer(o)
+        await asyncio.get_running_loop().run_in_executor(self.session.ex, lambda: None)
+        before = self.model.set_action_sampling.call_count
+        [e async for e in self.session.infer_chat(chat)]
+        # a reply samples no action; setting the server's base here would restart the adaptive temperature
+        self.assertEqual(self.model.set_action_sampling.call_count, before)
+
     async def test_text_options_and_proprioception(self):
         o = observation()
         o.temperature, o.top_k, o.text_temperature, o.proprioception_enabled = 0.3, 7, 0.1, False
@@ -174,6 +185,95 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         await self.infer(observation(2))
         self.model.restore.assert_called_once_with("before")
         self.assertEqual(self.model.act.call_count, 2)
+
+    async def test_text_top_k_outside_the_sampler_is_refused_where_it_arrives(self):
+        m, s = self.model, self.session
+        m.text_T, m.text_k = 0.1, 10                       # the server's own text sampling
+        s.text_top_k_max = 64                              # serve.py reads it from the kernel library
+        ns = lambda **kw: SimpleNamespace(**{**vars(observation()), **kw})
+        for o in (ns(text_top_k=80), ns(text_top_k=0), ns(top_k=100), ns(top_k=65, temperature=0.5),
+                  ns(text_top_k=65, text_temperature=0.3)):
+            with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+                await self.infer(o)
+        chat = SimpleNamespace(observation=ns(text_top_k=80), text_temperature=None, text_top_k=None)
+        with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+            [e async for e in s.infer_chat(chat)]
+        self.assertEqual(m.observe.call_count, 0)          # refused before the turn: nothing ran
+        # served: inside the range; greedy text does not look at top-k; a backend without a limit checks nothing
+        for T, k in ((None, 64), (None, 1), (0.0, 80), (0.0, 0), (0.7, None)):
+            ora.check_text_top_k(m, 64, T, k)
+        m.text_T = 0.0
+        ora.check_text_top_k(m, 64, None, 500)
+        ora.check_text_top_k(m, None, 0.5, 500)
+
+    async def test_debug_fields_carry_the_prepare_and_decode_times(self):
+        await self.infer(observation())
+        await self.infer(observation(2))
+        fields = ora.BackendDebugEvent.call_args.kwargs["fields"]
+        self.assertEqual({"server.prepare_ms", "server.decode_ms", "server.turn_ms", "server.resident_tokens"}
+                         - set(fields), set())
+
+    def test_without_the_adapter_the_backend_has_no_video_estimate(self):
+        backend = ora.OraFlashRtBackend(self.model)        # no adapter: the hello says chat_attachments false
+        self.addCleanup(backend.ex.shutdown)
+        self.assertIsNone(backend.text_top_k_max)
+        self.assertIsNone(getattr(backend, "estimate_chat_video", None))      # the official server answers 404
+        host = Mock()
+        host.get.return_value.estimate_chat_video.return_value = {"frames": 4}
+        self.model.dec.max_seq, self.model.max_text = 1000, 100
+        with_adapter = ora.OraFlashRtBackend(self.model, host=host)
+        self.addCleanup(with_adapter.ex.shutdown)
+        self.assertEqual(with_adapter.estimate_chat_video("query"), {"frames": 4})
+        host.get.return_value.estimate_chat_video.assert_called_once_with("query", 1000 - 100 - 4)
+
+    async def test_the_backend_gives_its_text_top_k_limit_to_its_sessions(self):
+        m = self.model
+        m.text_T, m.text_k = 0.1, 10
+        backend = ora.OraFlashRtBackend(m, host=Mock())    # (the adapter: a chat without an observation needs it)
+        self.addCleanup(backend.ex.shutdown)
+        backend.text_top_k_max = 64                        # as serve.py sets it, from the kernel library
+        session = await backend.open_session(SimpleNamespace(prompt="task"))
+        self.assertEqual(session.text_top_k_max, 64)
+        with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+            [e async for e in session.infer(SimpleNamespace(**{**vars(observation()), "text_top_k": 80}))]
+        # a chat without an observation carries its own options
+        chat = SimpleNamespace(observation=None, text_temperature=0.3, text_top_k=80, attachment=None)
+        with self.assertRaisesRegex(ValueError, "top 1 to 64"):
+            [e async for e in session.infer_chat(chat)]
+        self.assertEqual(m.observe.call_count, 0)
+
+    async def test_the_last_fragment_of_a_text_turn(self):
+        """A turn that ends on half a character sends what is left, as the official backend does; a turn that ends
+        the task sends nothing after its text."""
+        m = self.model
+        m.L.think, m.L.im_end = "think", "end"
+        m.L.tok.decode.side_effect = lambda ids, skip_special_tokens: "".join("\ufffd" if i == 9 else "x" for i in ids)
+
+        def think(on_tokens, timing, **options):
+            on_tokens([1, 9])                              # a character, then half of one
+            return SimpleNamespace(tokens=[1, 9], route=self.route)
+
+        m.think.side_effect = think
+        m.observe.side_effect = lambda *a, timing, **k: timing.update(vision_ms=0, prefill_ms=0, route_ms=0) or "text"
+        for self.route, deltas in (("text", [((1,), "x"), ((9,), "\ufffd")]), ("done", [((1,), "x")])):
+            ora.BackendTextDeltaEvent.reset_mock()
+            ora.BackendTaskDoneEvent.reset_mock()
+            await self.session.reset()
+            await self.infer(observation())                # (the first turn of an episode is a text turn)
+            sent = [(c.kwargs["token_ids"], c.kwargs["text"]) for c in ora.BackendTextDeltaEvent.call_args_list]
+            self.assertEqual(sent, deltas)                 # every fragment with its tokens (the official class's rule)
+            self.assertEqual(ora.BackendTaskDoneEvent.call_count, self.route == "done")
+
+    async def test_task_done_as_the_route_is_that_event_alone(self):
+        m = self.model
+        m.observe.side_effect = lambda *a, timing, **k: timing.update(vision_ms=0, prefill_ms=0, route_ms=0) or m.L.done
+        ora.BackendRouteEvent.reset_mock()
+        ora.BackendTaskDoneEvent.reset_mock()
+        events = await self.infer(observation())
+        ora.BackendRouteEvent.assert_not_called()          # the official backends send no route before task done
+        ora.BackendTaskDoneEvent.assert_called_once_with(m.L.done)
+        self.assertEqual(events, [ora.BackendTaskDoneEvent.return_value])
+        m.finish_done.assert_called_once_with()
 
 
 class DeviceFrameTest(unittest.TestCase):

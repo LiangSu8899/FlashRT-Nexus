@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 
 from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEvent, BackendRouteEvent,
                                              BackendTaskDoneEvent, BackendTextDeltaEvent, EpisodeContext, Route,
@@ -30,10 +31,10 @@ from flashrt_nexus.fleet import Fleet
 from flashrt_nexus.stage_scheduler import Cancelled, DeadlinePolicy
 
 if __package__:
-    from .provider import NotAhead, OraClient, OraProvider, model_request
+    from .provider import NotAhead, OraClient, OraProvider, check_text_top_k, model_request, request_text_options
     from .session import MediaCapabilities, _is_media, _noised, _same_observation
 else:   # run as a file
-    from provider import NotAhead, OraClient, OraProvider, model_request
+    from provider import NotAhead, OraClient, OraProvider, check_text_top_k, model_request, request_text_options
     from session import MediaCapabilities, _is_media, _noised, _same_observation
 
 _DONE = object()
@@ -62,6 +63,8 @@ class OraFleetSession:
     # ------------------------------------------------------------------------------------------ official protocol
     async def infer(self, observation: StreamingObservation):
         b, lease, sched = self.b, self.lease, self.b.sched
+        check_text_top_k(b.m, b.text_top_k_max, *request_text_options(observation))
+        t_in = time.perf_counter()
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
         emit = lambda ev: loop.call_soon_threadsafe(q.put_nowait, ev)
@@ -92,6 +95,9 @@ class OraFleetSession:
                     await asyncio.sleep(hold)
                     self.stats["held_ms"] += hold * 1e3
                     ev.timing["held_ms"] = hold * 1e3
+                # the server's time for this request, as the client's round trip sees it: the wait behind the
+                # other robots' stages and the hold are the server's, not the link's (a predicted turn: the hold)
+                ev.timing["total_ms"] = (time.perf_counter() - t_in) * 1e3
                 lease.delivered(a)
             elif isinstance(ev, BackendRouteEvent) and ev.route == Route.TEXT:
                 lease.rest()             # a reasoning turn: the robot stops until the next chunk
@@ -111,6 +117,7 @@ class OraFleetSession:
         if media and b.host is None:
             raise ValueError("native backend: chat attachments and chat without an observation need the "
                              "checkpoint's adapter (serve.py gives the backend one)")
+        check_text_top_k(b.m, b.text_top_k_max, *request_text_options(chat.observation, chat))
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
         emit = lambda ev: loop.call_soon_threadsafe(q.put_nowait, ev)
@@ -191,15 +198,19 @@ class OraFleetSession:
         elif kind == "action":
             t = f["timing"]
             if predicted:
-                t = dict(prepare_ms=0.0, vision_ms=t["vision_ms"], prefill_ms=t["prefill_ms"], route_ms=t["route_ms"],
-                         action_ms=t["action_ms"], decode_ms=t["decode_ms"], speculated_ms=t["total_ms"],
-                         speculative=1.0, graph_ms=0.0, vision_reused=1.0, total_ms=0.0)
+                t = dict({k: t[k] for k in ("vision_ms", "prefill_ms", "route_ms", "action_ms", "decode_ms") if k in t},
+                         speculated_ms=t["total_ms"], speculative=1.0, graph_ms=0.0, vision_reused=1.0, total_ms=0.0)
+            self._action_timing = t
             emit(BackendActionResult(token_ids=f["tokens"], actions=f["actions"], timing=dict(t)))
         elif kind == "debug":
             d, st = f, self.b.sched.stats
             total = 0.0 if predicted else d["total_ms"]
+            t = getattr(self, "_action_timing", None) or {}      # this turn's action chunk went out just before
             emit(BackendDebugEvent(fields={
                 "server.action_inference_ms": total, "server.turn_ms": total,
+                # the action decode, when this turn ran it itself (a shared stage decodes for all its turns); the
+                # request's preparation is not separated from the other robots' stages here: not reported
+                **({"server.decode_ms": t["decode_ms"]} if "decode_ms" in t else {}),
                 "server.resident_tokens": d["resident"], "server.physical_tokens": d["physical"],
                 "server.action_tokens": d["tokens"], "server.vision_reused": True if predicted else d["reused"],
                 "server.session_switches": st["switches"], "server.deferred_units": st["deferred"],

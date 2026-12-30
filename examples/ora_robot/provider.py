@@ -111,6 +111,29 @@ def decode_options(obs) -> dict:
                 action_top_k=pick(g("action_top_k"), g("top_k")))
 
 
+def check_text_top_k(m, limit, text_temperature, text_top_k):
+    """A request's text sampling against what the program samples with: the top 1 .. limit tokens at a temperature
+    (limit: the backend's text_top_k_max, the hello message's field of that name; None: nothing to check). Raised
+    where the request arrives, before its turn starts: the program refuses such a value only when the next text
+    turn begins, after the route was sent and action turns were served with it."""
+    if limit is None:
+        return
+    T = getattr(m, "text_T", 0.0) if text_temperature is None else float(text_temperature)
+    k = getattr(m, "text_k", 1) if text_top_k is None else int(text_top_k)
+    if T > 0 and not 1 <= k <= limit:
+        raise ValueError(f"text_top_k {k} at text temperature {T:g}: this server samples text from the top 1 to "
+                         f"{limit} tokens (text_top_k_max in its hello message)")
+
+
+def request_text_options(obs, chat=None) -> tuple:
+    """(text temperature, text top-k) a request asks for: an observation's own fields, else the common ones; a chat
+    without an observation carries its own."""
+    if obs is None:
+        return getattr(chat, "text_temperature", None), getattr(chat, "text_top_k", None)
+    o = decode_options(obs)
+    return o["text_temperature"], o["text_top_k"]
+
+
 def model_request(obs, context=None) -> dict:
     """What the model is given for an observation: frames, the state (None with proprioception off; with the
     training noise when the observation asks for it, the official function) and the decode options."""
@@ -147,8 +170,24 @@ class TextDisplay:
                 self.stopped = True
                 continue
             self.ids.append(t)
-        txt = self.L.tok.decode(self.ids, skip_special_tokens=False).rstrip("\ufffd")
+        decode = self.L.tok.decode
+        whole = decode(self.ids, skip_special_tokens=False)
+        txt = whole.rstrip("\ufffd")
         if txt == self.shown or not txt.startswith(self.shown):
+            return None
+        upto = len(self.ids)
+        if txt != whole:     # the tail is half a character: its tokens wait for the rest, as when tokens come singly
+            while upto - 1 > self.sent and decode(self.ids[:upto - 1], skip_special_tokens=False).rstrip("\ufffd") == txt:
+                upto -= 1
+        out = (tuple(self.ids[self.sent:upto]), txt[len(self.shown):])
+        self.shown, self.sent = txt, upto
+        return out
+
+    def flush(self):
+        """-> the fragment left when the turn ends on an incomplete character (the official backend sends what is
+        left then, except after a turn that ended the task), or None. A fragment always has its tokens."""
+        txt = self.L.tok.decode(self.ids, skip_special_tokens=False)
+        if self.sent == len(self.ids) or txt == self.shown or not txt.startswith(self.shown):
             return None
         out = (tuple(self.ids[self.sent:]), txt[len(self.shown):])
         self.shown, self.sent = txt, len(self.ids)
@@ -321,7 +360,8 @@ class OraProvider:
                 route, tm_obs, info = got
         if self._own_sampling(action_temperature, action_top_k):
             client.own_sampling = True
-        if bound:
+        # a chat reply samples no action: the adaptive temperature stays where the turns left it
+        if bound and chat is None:
             m.set_action_sampling(m.t_base0 if action_temperature is None else action_temperature, None)
         own_k = action_top_k if action_top_k not in (None, getattr(m, "k_action", None)) else None
         text_opts = {}
@@ -379,11 +419,13 @@ class OraProvider:
                 tm["fsq_ms"] = 0.0
             client.physical += 7
             total = (time.perf_counter() - t0) * 1e3
-            timing = dict(prepare_ms=0.0, vision_ms=tm["vision_ms"], prefill_ms=tm["prefill_ms"],
-                          route_ms=tm["route_ms"], action_ms=tm["action_ms"], decode_ms=tm["fsq_ms"],
+            timing = dict(vision_ms=tm["vision_ms"], prefill_ms=tm["prefill_ms"],
+                          route_ms=tm["route_ms"], action_ms=tm["action_ms"],
                           graph_ms=tm["vision_ms"] + tm["prefill_ms"] + tm["route_ms"] + tm["action_ms"],
                           queued_ms=(t_act - t_obs) * 1e3, shared=float(shared), vision_reused=float(reuse),
                           observed_with=float(tm.get("shared_obs", 1.0)), total_ms=total)
+            if res is None:                    # (a shared turn's decode is inside the shared stage: not this turn's)
+                timing["decode_ms"] = tm["fsq_ms"]
             emit("action", tokens=tuple(r.tokens), actions=r.actions, timing=timing)    # out before anything waits
             if res is None:
                 fleet.answered()               # (the stage goes on: the reads below wait for its last rows)
@@ -408,8 +450,7 @@ class OraProvider:
                     else:
                         m.act_finish()
             return "action"
-        if route == L.done:
-            emit("route", action=False, token=route)
+        if route == L.done:               # task done as the route token: that event alone, as the official backends
             emit("done", token=route)
             if not bound:
                 yield fleet.unit("think_begin", TEXT)
@@ -435,6 +476,9 @@ class OraProvider:
                 rounds += 1
             yield fleet.unit("think_end", TEXT)
             r = m.think_end(timing=tm)
+        piece = show.flush() if r.route != "done" else None      # (nothing follows the text of a turn that ends the task)
+        if piece is not None:
+            emit("text", tokens=piece[0], text=piece[1])
         client.physical += len(r.tokens)
         if self.log_text:
             print(f"{'CHAT' if chat is not None else 'TEXT'}_TURN tokens={len(r.tokens)} cycles={rounds} "
