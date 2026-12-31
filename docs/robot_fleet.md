@@ -181,28 +181,36 @@ within 100 ms / within a period, `real` cameras and `abc-sim` cameras:
 
 | Robots | `real` | | `abc-sim` | |
 |---|---|---|---|---|
-| 6 | 51.8 / 73.6 / 79.7 ms | 100 % / 100 % | 46.0 / 69.1 / 75.6 ms | 100 % / 100 % |
-| 7 | 59.8 / 87.9 / 98.5 ms | 99.3 % / 100 % | 48.3 / 72.1 / 77.8 ms | 100 % / 100 % |
-| 8 | 67.6 / 99.5 / 115 ms | 95.4 % / 100 % | 63.2 / 95.4 / 132 ms | 96.2 % / 99.7 % |
-| 9 | | | 66.6 / 99.4 / 118 ms | 95.3 % / 100 % |
-| 10 | | | 83.7 / 133 / 153 ms | 71.7 % / 99.6 % |
+| 4 | 32.8 / 47.4 / 55.4 ms | 100 % / 100 % | 30.9 / 36.5 / 51.6 ms | 100 % / 100 % |
+| 6 | 43.9 / 64.7 / 71.6 ms | 100 % / 100 % | 37.2 / 65.6 / 69.8 ms | 100 % / 100 % |
+| 7 | 52.6 / 92.3 / 110 ms | 98.2 % / 99.5 % | 44.6 / 67.6 / 88.4 ms | 99.6 % / 99.8 % |
+| 8 | 69.1 / 112 / 127 ms | 80.8 % / 99.6 % | 53.2 / 76.7 / 91.1 ms | 99.6 % / 100 % |
+| 9 | | | 59.0 / 89.4 / 104 ms | 98.6 % / 100 % |
+| 10 | | | 74.3 / 112 / 132 ms | 84.3 % / 99.7 % |
 
-Before observations were shared: 6 robots 58.7 / 99.4 / 148 ms (95 %) and 38.7 / 65.7 / 91.4 ms (99.8 %); 7 robots
-84.8 / 206 / 241 ms (60 %) and 69.6 / 185 / 213 ms (65 %); 8 robots (`abc-sim`) 80.7 / 227 / 245 ms (60 % / 71 %).
-With shared observations and each tail on its own, seven `real` robots were inside 100 ms in 88 % of the chunks and
-eight `abc-sim` ones in 67 %; the tails in one pass and the sessions' state kernels side by side (FlashRT
-`docs/ora_b200_sm100.md`: a robot's step in a group of four takes 15 ms of the worker instead of 19) are what
-eight and nine run on (a second run of eight `abc-sim` robots: 57.5 / 82.1 / 92.8 ms, 99.7 % / 100 %). The
-six-robot `abc-sim` median is 7 ms higher than without shared observations (a quarter of the observations run in
-pairs there: the first of a pair is ready later) and its p99 lower. What made seven fit is
-the rule for a busy worker: with every call narrowed to keep its most urgent turn on time, half of the
-observations still ran alone and the fleet stayed 40 ms behind; and a request queued behind its own session's tail
-was invisible to the stage it was about to reach. The two busy shares that switch the rule on and off are not
-sensitive: six `abc-sim` robots have a median of 46 ms with 0.9 / 0.75, 44 ms with 0.97 / 0.85 and 43 ms with
-0.9 / 0.6 (the p99 differs more between two runs of one setting, 76 and 98 ms, than between settings); with the
-first stage shared only for a deadline the same six are at 107 ms. With sixteen robots, past the card's capacity,
-86 % of the observations run in fours and the server answers 47 requests a second. The server's start captures a
-graph per group of sessions: 50 s with four robots, 80 s with ten, five minutes with sixteen.
+Six robots are inside the station's 100 ms in every chunk, seven in 98 % and more, eight and nine `abc-sim` robots
+in 99.6 % and 98.6 %; eight `real` robots in 81 % in this run (95 % in an earlier one on another host: 67.6 / 99.5 /
+115 ms) and inside the period in 99.6 %. The chunk that carries a reasoning turn waits behind the action turns
+that are due (the `TEXT` class above): 0.12 s with one robot, 0.16 to 0.2 s with four, a median of 0.3 to 0.9 s
+with six to ten.
+
+Before observations were shared (earlier runs): 6 robots 58.7 / 99.4 / 148 ms (95 %) and 38.7 / 65.7 / 91.4 ms (99.8
+%); 7 robots 84.8 / 206 / 241 ms (60 %) and 69.6 / 185 / 213 ms (65 %); 8 robots (`abc-sim`) 80.7 / 227 / 245 ms (60 %
+/ 71 %). With shared observations and each tail on its own, seven `real` robots were inside 100 ms in 88 % of the
+chunks and eight `abc-sim` ones in 67 %; the tails in one pass and the sessions' state kernels side by side (FlashRT
+`docs/ora_b200_sm100.md`: a robot's step in a group of four takes 15 ms of the worker instead of 19) are what eight
+and nine run on. With a quarter of its observations in pairs the six-robot `abc-sim` median was 7 ms higher than
+without shared observations (the first of a pair is ready later) and its p99 lower. What made seven fit is the rule
+for a busy worker: with every call narrowed to keep its most urgent turn on time, half of the observations still ran
+alone and the fleet stayed 40 ms behind; and a request queued behind its own session's tail was invisible to the stage
+it was about to reach. The two busy shares that switch the rule on and off are not sensitive: six `abc-sim` robots
+have a median of 46 ms with 0.9 / 0.75, 44 ms with 0.97 / 0.85 and 43 ms with 0.9 / 0.6 (the p99 differs more between
+two runs of one setting, 76 and 98 ms, than between settings); with the first stage shared only for a deadline the
+same six are at 107 ms. With sixteen robots, past the card's capacity, 78 % of the observations run in fours and the
+server answers 62 requests a second. The shared passes replay one CUDA graph per group size, pointed at the group's
+sessions before each replay (FlashRT `GraphRebind`; a graph per group of sessions before that: five minutes of start
+with sixteen robots, and 47 requests a second), so the server is ready half a minute after its start whatever the
+number of robots; its memory is 18 GiB with one robot, 27 with four, 32 with eight, 40 with sixteen.
 
 ## Correctness
 
@@ -223,8 +231,9 @@ graph per group of sessions: 50 s with four robots, 80 s with ten, five minutes 
 - The observations set the capacity: with 33 ms each, the action turns and the tail rows, three robots use about
   80 % of a period on this card when their action turns are shared, and a fourth does not fit. With three robots on
   the real station 6-9 % of the action requests come later than the lookahead wants (the robot keeps moving).
-- A shared action turn takes at most 4 robots (beyond 4 rows the decode kernels take another numeric path), and its
-  CUDA graph is captured per group of sessions: suited to a handful of robots per GPU.
+- A shared action turn takes at most 4 robots (beyond 4 rows the decode kernels take another numeric path). Its
+  CUDA graph is captured per group of sessions, which suits a handful of robots per GPU, except on a B200, where
+  one graph per group size serves every group.
 - Shared observations need a program whose long-row passes give a row the same bits at any row count. The B200
   program does. On the SM 12.0 cards cuBLASLt's split-K follows the row count and the tower's values depend on how
   many images a pass holds: `--batch-observe on` shares the decoder pass there with values that differ in the last

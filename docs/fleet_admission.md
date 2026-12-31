@@ -69,35 +69,36 @@ unshared); four at half rate are placed together and run 100 % on time.
 Here the official servers answer one robot in time and no more. Admission places two of four robots on the station's
 clock (100 % on time at 44 ms); with admission off, three run 100 % on time in these tests.
 
-**One B200** (FlashRT's SM 10.0 path, 33 ms per request with the mixed NVFP4 pair; a cloud container on shared
-cores; the same robots, 100 chunks each up to four robots and 150 from six on; the cameras of the `real` preset, a
+**One B200** (FlashRT's SM 10.0 path, 32 to 34 ms per request with the mixed NVFP4 pair; a cloud container on
+shared cores; the same robots, 150 chunks each; the cameras of the `real` preset, a
 540 x 960 one and two 360 x 640, or the `abc-sim` preset's three 450 x 600). `serve.py --robots N`, where steady
 observations of robots that wait together share their passes on this card. Request to action p50 / p99, and the
 chunks answered within 100 ms and within one period (166.7 ms):
 
 | Robots | `real` cameras | `abc-sim` cameras | SGLang, as it publishes for this card (`real`) |
 |---|---|---|---|
-| 1 | **33.5 / 37.4 ms**, 100 % / 100 % | **31.5 / 32.4 ms**, 100 % / 100 % | 47.2 / 48.0 ms |
-| 2 | **34.3 / 49.7 ms**, 100 % / 100 % | | |
-| 4 | **35.7 / 64.5 ms**, 100 % / 100 % | **32.9 / 60.0 ms**, 100 % / 100 % | 109.5 / 139.7 ms |
-| 6 | **51.8 / 79.7 ms**, 100 % / 100 % | **46.0 / 75.6 ms**, 100 % / 100 % | 141.4 / 201.4 ms, 78 % within a period; 127.1 / 155.2 ms, 100 %, with synchronized micro-batching |
-| 7 | **59.8 / 98.5 ms**, 99.3 % / 100 % | **48.3 / 77.8 ms**, 100 % / 100 % | |
-| 8 | **67.6 / 115 ms**, 95.4 % / 100 % | **63.2 / 132 ms**, 96.2 % / 99.7 % | 157.3 ms, 69 % within a period (`abc-sim`) |
-| 9 | | 66.6 / 118 ms, 95.3 % / 100 % | |
-| 10 | | 83.7 / 153 ms, 71.7 % / 99.6 % | |
+| 1 | **34.3 / 40.1 ms**, 100 % / 100 % | **31.3 / 36.4 ms**, 100 % / 100 % | 47.2 / 48.0 ms |
+| 2 | **33.6 / 45.2 ms**, 100 % / 100 % | | |
+| 4 | **32.8 / 55.4 ms**, 100 % / 100 % | **30.9 / 51.6 ms**, 100 % / 100 % | 109.5 / 139.7 ms |
+| 6 | **43.9 / 71.6 ms**, 100 % / 100 % | **37.2 / 69.8 ms**, 100 % / 100 % | 141.4 / 201.4 ms, 78 % within a period; 127.1 / 155.2 ms, 100 %, with synchronized micro-batching |
+| 7 | **52.6 / 110 ms**, 98.2 % / 99.5 % | **44.6 / 88.4 ms**, 99.6 % / 99.8 % | |
+| 8 | 69.1 / 127 ms, 80.8 % / 99.6 % | **53.2 / 91.1 ms**, 99.6 % / 100 % | 157.3 ms, 69 % within a period (`abc-sim`) |
+| 9 | | **59.0 / 104 ms**, 98.6 % / 100 % | |
+| 10 | | 74.3 / 132 ms, 84.3 % / 99.7 % | |
 
 The SGLang column is quoted from its cookbook page for Ora (without the drafter; where the time is taken is not
 stated there), not measured here; its criterion is an answer within the period, the station's is 101 ms after the
-request. Seven robots keep the station's 100 ms on this card; eight and nine keep it in 95 % of the chunks (a
-second run of eight `abc-sim` robots: 57.5 / 92.8 ms, 99.7 %). A robot's step takes 27 ms of the worker alone and
-19 / 16 / 15 ms in a group of two / three / four (observations, action turns and their tails in shared passes, the
-sessions' state kernels side by side: FlashRT `docs/ora_b200_sm100.md`); the scheduler shares observations once
-the worker is busy more than 90 % of the time (with four robots none, with six a quarter in pairs, with eight two
-thirds in pairs and threes) and, with time to spare, lets no request wait for another's. Before observations were
-shared, six `real` robots were inside 100 ms in 95 % of the chunks and seven in 60 %. Past its capacity the server
-answers 47 requests a second (16 robots on the station's clock, their reasoning turns included; the published
-SGLang figure is 50 with 16). The FP8 pair's request is 38 ms: six robots run 64.1 / 113 ms with it, 98 % within
-100 ms, and seven 73.4 / 113 ms, 93 % (before shared observations six were too many: 100 ms, 53 %).
+request. Six robots keep the station's 100 ms in every chunk on this card and seven in 98 % and more; eight and
+nine `abc-sim` robots in 99.6 % and 98.6 %, eight `real` ones in 81 % in this run (95 % in an earlier one on
+another host). A robot's step takes 26 ms of the worker alone and 18 / 15.5 / 15 ms in a group of two / three /
+four (observations, action turns and their tails in shared passes, the sessions' state kernels side by side:
+FlashRT `docs/ora_b200_sm100.md`); the scheduler shares observations once the worker is busy more than 90 % of the
+time (with four robots none, with six a fifth in pairs, with eight more than half in pairs and threes) and, with
+time to spare, lets no request wait for another's. Before observations were shared, six `real` robots were inside
+100 ms in 95 % of the chunks and seven in 60 %. Past its capacity the server answers 62 requests a second (16
+robots on the station's clock, their reasoning turns included; the published SGLang figure is 50 with 16). The
+FP8 pair's request is 38 ms: six robots run 64.1 / 113 ms with it, 98 % within 100 ms, and seven 73.4 / 113 ms,
+93 % (an earlier run; before shared observations six were too many: 100 ms, 53 %).
 
 With admission in front (`cards.py`): nine robots on the station's clock ask, four are admitted and run 99.5 % on
 time (28 to 55 ms), five are refused at the door with the reason (a fifth would be 0.90 of the period against the
