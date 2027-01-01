@@ -106,7 +106,7 @@ class _DeviceJpegServer(StreamingInferenceServer):
     backend at once: its worker finishes it and takes the frames to the vision tower while this thread admits the
     message (provider.FrameBatch). The same frame sent again is not decoded again."""
 
-    def __init__(self, *args, exact: bool = True, ahead: bool = False, **kwargs):
+    def __init__(self, *args, exact: bool = True, ahead: bool = False, robots: int = 1, **kwargs):
         import ora.inference.streaming.server as srv
 
         super().__init__(*args, **kwargs)
@@ -119,6 +119,9 @@ class _DeviceJpegServer(StreamingInferenceServer):
             shapes = self.config.camera_shapes
             self._jpeg = jpeg_rgb.JpegRgb(images=min(4, max(1, len(shapes))),
                                           max_pixels=max(1 << 20, max(h * w for h, w, _ in shapes)))
+            if hasattr(self._jpeg, "reserve"):        # every robot's held frames, before serving: a request then
+                # makes no device allocation (one beside a loaded card was seen to hold the whole server for seconds)
+                self._jpeg.reserve([(h, w) for h, w, _ in shapes], frames=3 * max(1, robots))
         self._ahead = bool(ahead and exact and hasattr(self._backend, "frames_ahead"))
         self._plain = bool(ahead)                     # the official check only for a header that is not the plain one
         self._last = ()                               # the frames of the last observation launched
@@ -406,7 +409,7 @@ def main():
     elif jpeg == "host":
         make_server = _ParallelJpegServer
     else:
-        make_server = functools.partial(_DeviceJpegServer, exact=jpeg == "device", ahead=a.frames_ahead)
+        make_server = functools.partial(_DeviceJpegServer, exact=jpeg == "device", ahead=a.frames_ahead, robots=a.robots)
     server = make_server(
         backend,
         StreamingServerCfg(
