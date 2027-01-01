@@ -223,8 +223,13 @@ class _DeviceJpegServer(StreamingInferenceServer):
 
 def keep_awake(server, worker: int):
     """While a robot is connected, the cores of this thread (the event loop) and of the model's worker thread do not
-    rest between its requests (flashrt_nexus/awake.py)."""
+    rest between its requests (flashrt_nexus/awake.py). What loading made is taken out of the interpreter's garbage
+    collections: a full one goes through all of it, 75 ms and more on a desktop host, in the middle of a request."""
+    import gc
+
     from flashrt_nexus.awake import Awake
+    gc.collect()
+    gc.freeze()
     awake, live, handle = Awake(), [0], server._handle_admitted_client
     awake.rest()
     for tid in (threading.get_native_id(), worker):
@@ -233,6 +238,8 @@ def keep_awake(server, worker: int):
     async def handled(websocket):
         live[0] += 1
         awake.up()
+        if live[0] == 1 and awake.running() < 2:
+            print("ORA_NATIVE_AWAKE this system does not let a process take the idle policy: the cores rest", flush=True)
         try:
             await handle(websocket)
         finally:
@@ -287,7 +294,8 @@ def main():
                          "behind it (FlashRT OraRtx.host_ahead); same values")
     ap.add_argument("--awake", action="store_true",
                     help="while a robot is connected, keep the serving threads' cores from resting between its "
-                         "requests: a process of idle priority per thread (a core each)")
+                         "requests: a process of idle priority per thread (a core each); and keep what loading made "
+                         "out of the interpreter's garbage collections")
     ap.add_argument("--robots", type=int, default=1, help="concurrent episodes; > 1 (or --fleet): stage scheduler")
     ap.add_argument("--fleet", action="store_true", help="the fleet backend also for one robot")
     ap.add_argument("--no-batch", action="store_true", help="fleet: action turns never share their weight passes")

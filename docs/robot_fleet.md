@@ -123,6 +123,8 @@ python examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafter <Ora-DFlash2-N
 | `--no-batch` | | action turns never share their weight passes |
 | `--batch-observe` | `auto` | steady observations of robots that wait together run in shared weight passes: `auto` where the card's program gives every robot the bits of its own turn (B200), `on` wherever the program has them, `off` never |
 | `--no-speculate` | | no speculative turn for the re-sent frame |
+| `--act-ahead` | | an action turn's bookkeeping is launched behind it instead of after its answer is waited for (FlashRT `OraRtx.host_ahead`; same values) |
+| `--awake` | | while a robot is connected, a process of idle priority per serving thread keeps its core from resting between requests (`flashrt_nexus/awake.py`; a core each) |
 
 A request is a turn of units `observe`, then `act` (shared) or reasoning rounds. With shared observations a steady
 request opens with `arrive` (host side: its frames are checked and compared with the last ones; no session is bound)
