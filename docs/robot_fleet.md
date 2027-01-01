@@ -177,42 +177,54 @@ reasons takes 56 ms, as any other.
 
 Four episodes on one model take 16.9 GiB of GPU memory (one: 14.7 GiB).
 
-One B200 (FlashRT's SM 10.0 path, the mixed NVFP4 pair), virtual robots on the station's clock, 150 chunks each,
-steady observations shared (`--batch-observe auto`). Request to action p50 / p95 / p99 and the chunks answered
-within 100 ms / within a period, `real` cameras and `abc-sim` cameras:
+One B200 (FlashRT's SM 10.0 path, the mixed NVFP4 pair; a busy host), steady observations shared
+(`--batch-observe auto`). One server with room for 24 robots, then N virtual robots on the station's clock, 150
+chunks each (240 from 14 robots on), one N after the other; every row over the time all N are there. Request to
+action p50 / p99 and the share of the action requests answered within a period / within 100 ms, `real` cameras and
+`abc-sim` cameras:
 
 | Robots | `real` | | `abc-sim` | |
 |---|---|---|---|---|
-| 4 | 32.8 / 47.4 / 55.4 ms | 100 % / 100 % | 30.9 / 36.5 / 51.6 ms | 100 % / 100 % |
-| 6 | 43.9 / 64.7 / 71.6 ms | 100 % / 100 % | 37.2 / 65.6 / 69.8 ms | 100 % / 100 % |
-| 7 | 52.6 / 92.3 / 110 ms | 98.2 % / 99.5 % | 44.6 / 67.6 / 88.4 ms | 99.6 % / 99.8 % |
-| 8 | 69.1 / 112 / 127 ms | 80.8 % / 99.6 % | 53.2 / 76.7 / 91.1 ms | 99.6 % / 100 % |
-| 9 | | | 59.0 / 89.4 / 104 ms | 98.6 % / 100 % |
-| 10 | | | 74.3 / 112 / 132 ms | 84.3 % / 99.7 % |
+| 1 | 29.8 / 38.2 ms | 100 % / 100 % | 26.9 / 33.0 ms | 100 % / 100 % |
+| 2 | 28.1 / 33.7 ms | 100 % / 100 % | 28.0 / 32.1 ms | 100 % / 100 % |
+| 4 | 30.8 / 41.1 ms | 100 % / 100 % | 31.4 / 46.7 ms | 100 % / 100 % |
+| 8 | 44.2 / 66.0 ms | 100 % / 100 % | 38.6 / 61.2 ms | 100 % / 100 % |
+| 9 | **55.0 / 81.1 ms** | **100 % / 100 %** | 45.0 / 68.4 ms | 100 % / 100 % |
+| 10 | 75.6 / 117 ms | 100 % / 88.7 % | 50.7 / 79.2 ms | 100 % / 100 % |
+| 11 | **95.1 / 137 ms** | **100 %** / 59.4 % | **55.9 / 86.3 ms** | **100 % / 100 %** |
+| 12 | 151 / 182 ms | 86.1 % / 2.5 % | **73.2 / 120 ms** | **100 %** / 91.8 % |
+| 13 | | | 128 / 180 ms | 96.2 % / 9.6 % |
+| 14 | | | 148 / 218 ms | 72.0 % / 0.2 % |
+| 16 | 224 / 280 ms | 1.8 % / 0 % | 196 / 250 ms | 13.4 % / 0 % |
+| 24 | 344 / 379 ms | 0 % / 0 % | 301 / 356 ms | 0 % / 0 % |
 
-Six robots are inside the station's 100 ms in every chunk, seven in 98 % and more, eight and nine `abc-sim` robots
-in 99.6 % and 98.6 %; eight `real` robots in 81 % in this run (95 % in an earlier one on another host: 67.6 / 99.5 /
-115 ms) and inside the period in 99.6 %. The chunk that carries a reasoning turn waits behind the action turns
-that are due (the `TEXT` class above): 0.12 s with one robot, 0.16 to 0.2 s with four, a median of 0.3 to 0.9 s
-with six to ten.
+Eleven `real` robots are answered within the period in every chunk, nine within the station's 100 ms; twelve have a
+median of 151 ms with 86 % inside the period. Twelve `abc-sim` robots are inside the period in every chunk, eleven
+inside 100 ms; thirteen in 96 %, fourteen in 72 % with a median of 148 ms. Past that the server answers 66 to 67
+requests a second (`real`) and 74 (`abc-sim`) whatever the number of robots, three quarters and more of the
+observations in fours. With `--awake` on the same host: ten `real` robots inside 100 ms in every chunk (55.9 / 82.0 ms), eleven
+inside the period (80.5 / 130 ms), twelve in 92 %; twelve `abc-sim` robots inside 100 ms in 99.3 % (64.1 / 98.4 ms),
+thirteen inside the period in every chunk (95.8 / 137 ms). On a quiet host one robot takes 22 ms instead of 30 and
+eight 34 / 57 ms instead of 44 / 66. The chunk that carries a reasoning turn waits behind the action turns that are
+due (the `TEXT` class above): 0.11 s with one robot, 0.12 to 0.3 s with two to four, a median of 0.5 to 1.1 s with
+eight to twelve.
 
-Before observations were shared (earlier runs): 6 robots 58.7 / 99.4 / 148 ms (95 %) and 38.7 / 65.7 / 91.4 ms (99.8
-%); 7 robots 84.8 / 206 / 241 ms (60 %) and 69.6 / 185 / 213 ms (65 %); 8 robots (`abc-sim`) 80.7 / 227 / 245 ms (60 %
-/ 71 %). With shared observations and each tail on its own, seven `real` robots were inside 100 ms in 88 % of the
-chunks and eight `abc-sim` ones in 67 %; the tails in one pass and the sessions' state kernels side by side (FlashRT
-`docs/ora_b200_sm100.md`: a robot's step in a group of four takes 15 ms of the worker instead of 19) are what eight
-and nine run on. With a quarter of its observations in pairs the six-robot `abc-sim` median was 7 ms higher than
-without shared observations (the first of a pair is ready later) and its p99 lower. What made seven fit is the rule
-for a busy worker: with every call narrowed to keep its most urgent turn on time, half of the observations still ran
-alone and the fleet stayed 40 ms behind; and a request queued behind its own session's tail was invisible to the stage
-it was about to reach. The two busy shares that switch the rule on and off are not sensitive: six `abc-sim` robots
-have a median of 46 ms with 0.9 / 0.75, 44 ms with 0.97 / 0.85 and 43 ms with 0.9 / 0.6 (the p99 differs more between
-two runs of one setting, 76 and 98 ms, than between settings); with the first stage shared only for a deadline the
-same six are at 107 ms. With sixteen robots, past the card's capacity, 78 % of the observations run in fours and the
-server answers 62 requests a second. The shared passes replay one CUDA graph per group size, pointed at the group's
-sessions before each replay (FlashRT `GraphRebind`; a graph per group of sessions before that: five minutes of start
-with sixteen robots, and 47 requests a second), so the server is ready half a minute after its start whatever the
-number of robots; its memory is 18 GiB with one robot, 27 with four, 32 with eight, 40 with sixteen.
+How the fleet got there (earlier builds of the program, each number its own run's): before observations were
+shared, 6 robots 58.7 / 99.4 / 148 ms (95 % inside 100 ms) and 38.7 / 65.7 / 91.4 ms (99.8 %); 7 robots 84.8 / 206 /
+241 ms (60 %) and 69.6 / 185 / 213 ms (65 %). With shared observations and each tail on its own, seven `real` robots
+were inside 100 ms in 88 % of the chunks and eight `abc-sim` ones in 67 %; with the tails in one pass and the
+sessions' state kernels side by side seven and nine were in 98 %. What made seven fit then is the rule for a busy
+worker: with every call narrowed to keep its most urgent turn on time, half of the observations still ran alone and
+the fleet stayed 40 ms behind; and a request queued behind its own session's tail was invisible to the stage it was
+about to reach. The two busy shares that switch the rule on and off are not sensitive: six `abc-sim` robots had a
+median of 46 ms with 0.9 / 0.75, 44 ms with 0.97 / 0.85 and 43 ms with 0.9 / 0.6 (the p99 differed more between two
+runs of one setting than between settings); with the first stage shared only for a deadline the same six were at
+107 ms. The program's own steps since then (its decode rounds and rows kernels, and a server that asks the driver
+for nothing while it serves: FlashRT `docs/ora_b200_sm100.md`) are what nine to thirteen run on. The shared passes
+replay one CUDA graph per group size, pointed at the group's sessions before each replay (FlashRT `GraphRebind`; a
+graph per group of sessions before that: five minutes of start with sixteen robots), so the server is ready half a
+minute after its start whatever the number of robots; its memory is 15.5 GiB with one robot, 28 with four, 34 with
+eight, 59 with room for twenty-four.
 
 ## Correctness
 

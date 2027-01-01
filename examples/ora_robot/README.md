@@ -260,26 +260,29 @@ One B200 in a cloud container, FlashRT's SM 10.0 path (FlashRT `docs/ora_b200_sm
 the station in real time with GPU rendering, seeds 0-9 x 3 tasks (30 episodes). The cameras' JPEGs are decoded on
 the GPU with the official decoder's pixels (`--jpeg device`, the default on this card).
 
-| | FlashRT native + this session (W4A4 decode rows, the default) | with BF16 activations in the decode rows (`FRT_SM100_FP4_ROWS=0`) |
+| | FlashRT native + this session (the defaults) | with the FP8 x BF16 rows kernel on the verification rounds alone (`FRT_SM100_UMMA_E4M3_MIN_ROWS=13`) |
 |---|---|---|
-| Action request, p50 / p95 | **34.0 / 36.2 ms** | 35.0 / 37.7 ms |
-| Request with reasoning text, p50 / p90 | **98.1 / 118.9 ms** | 98.7 / 118.3 ms |
-| All requests, p99 / max | 107.3 / 142.6 ms | 110.6 / 141.0 ms |
-| First request of an episode (median) | 140 ms | 144 ms |
-| Model time per episode (median) | 4.5 s | 4.7 s |
-| Action chunks that arrived late (underflows), of 3600 | 166 | 160 |
+| Action request, p50 / p95 | **21.1 / 22.5 ms** | 22.1 / 23.6 ms |
+| Request with reasoning text, p50 / p90 | **58.5 / 74.0 ms** | 60.9 / 75.3 ms |
+| All requests, p99 / max | 64.4 / 125 ms | 65.1 / 97 ms |
+| First request of an episode (median) | 82 ms | 83 ms |
+| Model time per episode (median) | 2.8 s | 2.9 s |
+| Action chunks that arrived late (underflows), of 3600 | 30 (each episode's first) | 30 |
 | **Task success** | **24 / 30** | **22 / 30** |
 
-Per task (10 seeds each): count one into opaque box 10/10 and 10/10; in-hand transfer 8/10 and 7/10; turn mug right
-side up 6/10 and 5/10. A reasoning turn's text takes 11 ms and 4.7 ms per verify round (8.7 tokens a round in these
-episodes); the speculative re-sent turn was right for all 170 re-sent observations.
+Per task (10 seeds each): count one into opaque box 10/10 and 10/10; in-hand transfer 8/10 and 8/10; turn mug right
+side up 6/10 and 4/10. A reasoning turn's text takes 1.7 ms and 3.3 ms per verify round (8.7 tokens a round in these
+episodes). This run's host was a quiet one; on a busy host a request takes 27 to 30 ms, and 21 to 23 ms again with
+`--frames-ahead --act-ahead --awake`.
 
-Several robots on this card (`--robots N`, virtual robots on the station's clock; request to action p50 / p99 and
-the chunks answered within 100 ms): 4 robots 32.8 / 55.4 ms, 100 %; 6 robots 43.9 / 71.6 ms, 100 %; 7 robots
-52.6 / 110 ms, 98.2 %; 8 robots 69.1 / 127 ms, 80.8 % (with the `abc-sim` cameras 8 robots 53.2 / 91.1 ms, 99.6 %,
-and 9 robots 59.0 / 104 ms, 98.6 %). Steady observations of robots that wait together, their action turns and the
-tails after them share their weight passes here, with the bits of each robot's own turn. The table, next to the numbers
-SGLang publishes for this card: [`docs/fleet_admission.md`](../../docs/fleet_admission.md).
+Several robots on this card (`--robots N`, virtual robots on the station's clock; request to action p50 / p99 over
+the time all of them are there, on a busy host): 4 robots 30.8 / 41.1 ms; 8 robots 44.2 / 66.0 ms; 9 robots 55.0 /
+81.1 ms, the most that keep the station's 100 ms in every chunk; 11 robots 95.1 / 137 ms, the most that are answered
+within the control period in every chunk; 12 robots 151 / 182 ms, 86 % within the period. With the `abc-sim` cameras
+11 robots keep the 100 ms (55.9 / 86.3 ms), 12 the period (73.2 / 120 ms), and 14 have a median of 148 ms with 72 %
+inside the period. Steady observations of robots that wait together, their action turns and the tails after them
+share their weight passes here, with the bits of each robot's own turn. The table, next to the numbers SGLang
+publishes for this card: [`docs/fleet_admission.md`](../../docs/fleet_admission.md).
 
 ### Jetson AGX Thor
 
