@@ -101,6 +101,16 @@ The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-u
   through torchvision, whose chroma upsampling and IDCT are not libjpeg's (the pixels differ: on hard chroma edges
   by up to half the range). `host`: the official decoder, the cameras concurrently (the default elsewhere);
 - `--serial-jpeg`: the official one-after-another decode;
+- `--frames-ahead`, `--act-ahead`, `--awake` (off by default): the host's part of a robot's request beside the
+  device's work instead of between its stages; the tokens and actions are the same bits.
+  `--frames-ahead` (one robot, `--jpeg device`): the decode of an observation's frames is launched the moment the
+  message is read, and the worker takes them on to the vision tower; the message's admission, its accepted answer,
+  the turn's hand-over to the worker and its token ids are done meanwhile;
+  `--act-ahead`: the action program is launched as soon as its route is read, and the turn's bookkeeping behind it
+  (FlashRT `OraRtx.host_ahead`);
+  `--awake`: while a robot is connected, a process of idle priority per serving thread keeps the thread's core from
+  resting between two requests (`flashrt_nexus/awake.py`: a core each); what the host does for a request otherwise
+  starts on a core that has just woken up;
 - `--action-temperature`, `--action-top-k`, `--text-temperature` (0: greedy text), `--text-top-k`,
   `--max-context-tokens`, `--max-text-tokens` (the most tokens of one reasoning turn or chat reply, 2048).
 

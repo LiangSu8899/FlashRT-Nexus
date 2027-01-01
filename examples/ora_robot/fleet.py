@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 
 from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEvent, BackendRouteEvent,
@@ -363,6 +364,10 @@ class OraFleetBackend(MediaCapabilities):
     def on_worker(self, fn):
         """Run fn() on the worker thread (it owns the model), bound to a session; blocking."""
         return self.fleet.on_worker(fn)
+
+    def worker(self) -> int:
+        """The native id of the thread the model's stages run on."""
+        return self.fleet.on_worker(threading.get_native_id)
 
     async def open_session(self, context: EpisodeContext) -> OraFleetSession:
         s = OraFleetSession(self, context, self.fleet.take())

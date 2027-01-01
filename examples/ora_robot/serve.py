@@ -35,7 +35,7 @@ from flash_rt.models.ora.image_rtx import smart_resize  # noqa: E402
 if __package__:
     from .fleet import OraFleetBackend  # noqa: E402
     from .media import LazyHost  # noqa: E402
-    from .provider import DeviceFrame, ora_model  # noqa: E402
+    from .provider import DeviceFrame, FrameBatch, ora_model, plain_header  # noqa: E402
     from .session import OraFlashRtBackend  # noqa: E402
     from .targets import program_class, shared_observations  # noqa: E402
 else:   # run as a file
@@ -43,7 +43,7 @@ else:   # run as a file
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))   # flashrt_nexus
     from fleet import OraFleetBackend  # noqa: E402
     from media import LazyHost  # noqa: E402
-    from provider import DeviceFrame, ora_model  # noqa: E402
+    from provider import DeviceFrame, FrameBatch, ora_model, plain_header  # noqa: E402
     from session import OraFlashRtBackend  # noqa: E402
     from targets import program_class, shared_observations  # noqa: E402
 
@@ -100,9 +100,13 @@ class _DeviceJpegServer(StreamingInferenceServer):
     (flash_rt.hardware.blackwell.jpeg_rgb); an image it does not take (not a plain baseline JPEG) goes to the official
     decoder, which decodes it or raises its own error.
     not exact: nvJPEG through torchvision, one batch per observation. Its chroma upsampling and IDCT are not
-    libjpeg's: the pixels differ from the official decoder's (README, --jpeg)."""
+    libjpeg's: the pixels differ from the official decoder's (README, --jpeg).
+    ahead: PIL opens an image for the header check only when its header is not the plain one (plain_header). With
+    exact and a backend that has frames_ahead, the decode of an observation's frames is launched and handed to the
+    backend at once: its worker finishes it and takes the frames to the vision tower while this thread admits the
+    message (provider.FrameBatch). The same frame sent again is not decoded again."""
 
-    def __init__(self, *args, exact: bool = True, **kwargs):
+    def __init__(self, *args, exact: bool = True, ahead: bool = False, **kwargs):
         import ora.inference.streaming.server as srv
 
         super().__init__(*args, **kwargs)
@@ -115,7 +119,11 @@ class _DeviceJpegServer(StreamingInferenceServer):
             shapes = self.config.camera_shapes
             self._jpeg = jpeg_rgb.JpegRgb(images=min(4, max(1, len(shapes))),
                                           max_pixels=max(1 << 20, max(h * w for h, w, _ in shapes)))
+        self._ahead = bool(ahead and exact and hasattr(self._backend, "frames_ahead"))
+        self._plain = bool(ahead)                     # the official check only for a header that is not the plain one
+        self._last = ()                               # the frames of the last observation launched
         decoded, decode = self._decoded, srv.decode_jpeg_rgb
+        self._official_decode = decode
 
         def lookup(payload, shape):
             hit = decoded.pop(id(payload), None)
@@ -160,15 +168,44 @@ class _DeviceJpegServer(StreamingInferenceServer):
         except RuntimeError:                     # nvJPEG refused one: the official decoder takes these images
             return [None] * len(payloads)
 
+    def _chat_from_message(self, message, camera_shapes=None):
+        self._in_chat = True                          # (its observation is no robot turn: decoded and waited for)
+        try:
+            return super()._chat_from_message(message, camera_shapes)
+        finally:
+            self._in_chat = False
+
+    _in_chat = False
+
+    def _launch(self, images, shapes) -> bool:
+        """The frames of a robot's observation on their way through the decoder, and with the backend. False: not
+        for this path (an image the official check has to look at)."""
+        if len(images) > self._jpeg.n or not all(map(plain_header, images, shapes)):
+            return False
+        if len(self._last) == len(images) and all(f.payload == im and f.shape == tuple(sh)
+                                                  for f, im, sh in zip(self._last, images, shapes)):
+            frames = self._last                       # the frame sent again after a text turn
+        else:
+            official, device = self._official_decode, self._jpeg.device
+            frames = FrameBatch(self._jpeg.begin(images), images, shapes,
+                                lambda i: torch.from_numpy(official(images[i], shapes[i])).to(device)).frames
+            self._last = frames
+        self._backend.frames_ahead(frames)
+        for im, sh, f in zip(images, shapes, frames):
+            self._decoded[id(im)] = (im, sh, f)
+        return True
+
     def _observation_from_message(self, message, camera_shapes=None):
         if message.get("image_encoding") == "jpeg":
             images = tuple(message.get("images") or ())
             shapes = self.config.camera_shapes if camera_shapes is None else camera_shapes
-            if len(images) == len(shapes) and sum(h * w * c for h, w, c in shapes) <= self.config.max_message_size:
+            fits = len(images) == len(shapes) and sum(h * w * c for h, w, c in shapes) <= self.config.max_message_size
+            if fits and not (self._ahead and not self._in_chat and self._launch(images, shapes)):
                 ok = []
                 for im, sh in zip(images, shapes):
                     try:
-                        self._header(im, sh)
+                        if not (self._plain and plain_header(im, sh)):
+                            self._header(im, sh)
                         ok.append((im, sh))
                     except BaseException as e:   # raised where the official parser decodes this image
                         self._decoded[id(im)] = (im, sh, e)
@@ -182,6 +219,28 @@ class _DeviceJpegServer(StreamingInferenceServer):
             return super()._observation_from_message(message, camera_shapes)
         finally:
             self._decoded.clear()
+
+
+def keep_awake(server, worker: int):
+    """While a robot is connected, the cores of this thread (the event loop) and of the model's worker thread do not
+    rest between its requests (flashrt_nexus/awake.py)."""
+    from flashrt_nexus.awake import Awake
+    awake, live, handle = Awake(), [0], server._handle_admitted_client
+    awake.rest()
+    for tid in (threading.get_native_id(), worker):
+        awake.keep(tid)
+
+    async def handled(websocket):
+        live[0] += 1
+        awake.up()
+        try:
+            await handle(websocket)
+        finally:
+            live[0] -= 1
+            if not live[0]:
+                awake.rest()
+    server._handle_admitted_client = handled
+    return awake
 
 
 def _sha256(path: Path) -> str:
@@ -220,6 +279,15 @@ def main():
                          "has the decoder): on the GPU with libjpeg's pixels, the official decoder's bit for bit; "
                          "nvjpeg: nvJPEG on the GPU (pixels differ from the official decoder's); host: the official "
                          "decoder, the cameras concurrently")
+    ap.add_argument("--frames-ahead", action="store_true",
+                    help="an observation's frames go through the device's JPEG decoder and the vision tower while its "
+                         "message is admitted, instead of before and after (one robot, --jpeg device); same values")
+    ap.add_argument("--act-ahead", action="store_true",
+                    help="the action program is launched as soon as its route is read, and the turn's bookkeeping "
+                         "behind it (FlashRT OraRtx.host_ahead); same values")
+    ap.add_argument("--awake", action="store_true",
+                    help="while a robot is connected, keep the serving threads' cores from resting between its "
+                         "requests: a process of idle priority per thread (a core each)")
     ap.add_argument("--robots", type=int, default=1, help="concurrent episodes; > 1 (or --fleet): stage scheduler")
     ap.add_argument("--fleet", action="store_true", help="the fleet backend also for one robot")
     ap.add_argument("--no-batch", action="store_true", help="fleet: action turns never share their weight passes")
@@ -260,6 +328,8 @@ def main():
     if tuple(keys) != model.L.CAMERAS:
         raise ValueError(f"cameras must be {model.L.CAMERAS} in this order")
     model.set_text_sampling(a.text_temperature, a.text_top_k)       # an observation's own options override these
+    if a.act_ahead:
+        model.host_ahead = True
     robot = get_robot_config(a.embodiment_id)
     norm_stats = NormStatsRegistry.from_json(str(a.policy / "norm_stats.json")).get(a.embodiment_id)
     cfg = json.loads((a.policy / "ora_config.json").read_text())
@@ -308,7 +378,7 @@ def main():
     elif jpeg == "host":
         make_server = _ParallelJpegServer
     else:
-        make_server = functools.partial(_DeviceJpegServer, exact=jpeg == "device")
+        make_server = functools.partial(_DeviceJpegServer, exact=jpeg == "device", ahead=a.frames_ahead)
     server = make_server(
         backend,
         StreamingServerCfg(
@@ -334,6 +404,8 @@ def main():
                 await loop.run_in_executor(backend.ex, model.capture_all)
             await warm(tuple(shapes))
         await asyncio.get_running_loop().run_in_executor(None, loading.join)   # the adapter, loaded meanwhile
+        if a.awake:
+            keep_awake(server, backend.worker())
         print(f"ORA_NATIVE_READY load+warm {time.perf_counter() - t0:.1f} s, "
               f"allocated {torch.cuda.memory_allocated() / 2**30:.2f} GiB", flush=True)
         await server.run()

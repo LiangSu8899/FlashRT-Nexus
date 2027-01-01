@@ -16,6 +16,7 @@ top_k, else the server's (`decode_options`). Text at a temperature is sampled by
 """
 from __future__ import annotations
 
+import threading
 import time
 
 import numpy as np
@@ -45,17 +46,25 @@ class DeviceFrame:
     deterministic), so a re-sent frame is recognized without reading pixels back from the device.
 
     host() is a host copy of the pixels, read back once on first use (numpy takes the frame through it; the
-    official adapter is handed host arrays: media.host_chat)."""
-    __slots__ = ("tensor", "payload", "_host")
+    official adapter is handed host arrays: media.host_chat).
+
+    batch: the FrameBatch of a frame whose decode was launched and not waited for (tensor None): `tensor` waits."""
+    __slots__ = ("_tensor", "payload", "_shape", "batch", "_host")
     dtype = np.dtype(np.uint8)
     ndim = 3
 
-    def __init__(self, tensor, payload):
-        self.tensor, self.payload, self._host = tensor, payload, None
+    def __init__(self, tensor, payload, shape=None, batch=None):
+        self._tensor, self.payload, self._shape, self.batch, self._host = tensor, payload, shape, batch, None
+
+    @property
+    def tensor(self):
+        if self._tensor is None:
+            self.batch.finish()
+        return self._tensor
 
     @property
     def shape(self) -> tuple:
-        return tuple(self.tensor.shape)
+        return tuple(self._tensor.shape if self._shape is None else self._shape)
 
     def host(self) -> np.ndarray:
         if self._host is None:
@@ -65,6 +74,56 @@ class DeviceFrame:
     def __array__(self, dtype=None, copy=None):
         a = self.host()
         return a if dtype is None else a.astype(dtype)
+
+
+class FrameBatch:
+    """The frames of one observation whose decode was launched (FlashRT's JpegRgb.begin()) and is finished by whoever
+    first takes a frame's pixels: on the worker, while the server goes on. official(i): the official decoder's pixels
+    of payload i on the device, for an image the decoder does not take; it raises the official error."""
+
+    def __init__(self, decode, payloads, shapes, official):
+        self.decode, self.official, self._lock = decode, official, threading.Lock()
+        self.frames = tuple(DeviceFrame(None, p, sh, self) for p, sh in zip(payloads, shapes))
+
+    def finish(self):
+        with self._lock:
+            if self.decode is not None:
+                got = self.decode.finish()
+                for i, f in enumerate(self.frames):
+                    f._tensor = self.official(i) if got[i] is None else got[i]
+                self.decode = None
+
+
+def plain_header(payload, shape) -> bool:
+    """A JPEG whose header is the plain baseline one of a camera of this size: start, JFIF, quantization and code
+    tables, one baseline frame of three components of `shape`, its scan. The official check (PIL opens the image:
+    JPEG, mode RGB, the contract's size) accepts every such header; False only says that it has to look itself."""
+    if payload[:3] != b"\xff\xd8\xff":
+        return False
+    i, n, size = 2, len(payload), None
+    while i + 4 <= n and payload[i] == 0xFF:
+        m, length = payload[i + 1], payload[i + 2] << 8 | payload[i + 3]
+        if i + 2 + length > n:
+            return False
+        if m == 0xDA:
+            return size == tuple(shape)
+        if m == 0xC0:
+            if length != 17 or size is not None or payload[i + 4] != 8:
+                return False
+            size = (payload[i + 5] << 8 | payload[i + 6], payload[i + 7] << 8 | payload[i + 8], payload[i + 9])
+        elif m == 0xE0:
+            if length < 16 or payload[i + 4:i + 9] != b"JFIF\0":
+                return False
+        elif m == 0xDB:
+            j, end = i + 4, i + 2 + length
+            while j < end:
+                j += 1 + 64 * (2 if payload[j] >> 4 else 1)
+            if j != end:
+                return False
+        elif m != 0xC4:
+            return False
+        i += 2 + length
+    return False
 
 
 def same_frame(a, b) -> bool:
@@ -86,9 +145,12 @@ class VisionCandidate:
         self.frames = None
         self.hits = self.misses = 0
 
-    def matches(self, images) -> bool:
-        ok = self.frames is not None and len(images) == len(self.frames) and all(
+    def holds(self, images) -> bool:
+        return self.frames is not None and len(images) == len(self.frames) and all(
             same_frame(a, b) for a, b in zip(images, self.frames))
+
+    def matches(self, images) -> bool:
+        ok = self.holds(images)
         self.hits += ok
         self.misses += not ok
         return ok

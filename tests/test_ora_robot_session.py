@@ -20,6 +20,7 @@ def load_session():
 
 
 ora = load_session()
+provider = SimpleNamespace(**ora.model_frames.__globals__)     # the provider module the session imported
 
 
 def observation(value=1, top_k=None):
@@ -274,6 +275,151 @@ class OraSessionTest(unittest.IsolatedAsyncioTestCase):
         ora.BackendTaskDoneEvent.assert_called_once_with(m.L.done)
         self.assertEqual(events, [ora.BackendTaskDoneEvent.return_value])
         m.finish_done.assert_called_once_with()
+
+
+class Decode:
+    """FlashRT's JpegRgb.begin(): a launched decode; finish() gives a frame per image, None for one it does not take."""
+
+    def __init__(self, frames):
+        self.frames, self.asked = frames, 0
+
+    def finish(self):
+        self.asked += 1
+        return self.frames
+
+
+class FramesAheadTest(unittest.IsolatedAsyncioTestCase):
+    """The frames in the vision tower before their turn, the action program launched from observe()."""
+
+    async def asyncSetUp(self):
+        m = self.model = Mock(t_base=0.05, t_base0=0.05, preserved_len=0, turn_rows=1, opening=False, drafter=None,
+                              host_ahead=True, k_action=25)
+        m.L.is_action.return_value = True
+        m.prep.frames = [np.zeros((4, 6, 3), np.uint8)]
+        m.observe.side_effect = lambda *a, timing, **k: timing.update(vision_ms=1, prefill_ms=1, route_ms=0) or "action"
+        m.act.side_effect = lambda *, timing, top_k=None: (timing.update(action_ms=1, fsq_ms=0)
+                                                           or SimpleNamespace(tokens=[2], actions=[3], repeat_triggered=False))
+        m.act_sampling.return_value = ((0.6, 4), (0.5, 4))
+        m.sampling_state.return_value = (0.05, 0)
+        m.encode_ahead.side_effect = lambda frames: ("run", int(frames[0][0, 0, 0]))
+        self.backend = ora.OraFlashRtBackend(m)
+        self.addCleanup(self.backend.ex.shutdown)
+        self.session = await self.backend.open_session(SimpleNamespace(prompt="task"))
+
+    def batch(self, value, taken=True, shape=(4, 6, 3), official=None):
+        decode = Decode([np.full(shape, value, np.uint8) if taken else None])
+        return provider.FrameBatch(decode, [bytes([value])], [shape],
+                                   official or (lambda i: np.full(shape, 99, np.uint8))), decode
+
+    async def infer(self, frames, top_k=None):
+        obs = SimpleNamespace(images=frames, state=np.zeros(1), action_top_k=top_k, action_temperature=None,
+                              text_temperature=None)
+        return [e async for e in self.session.infer(obs)]
+
+    def last(self):
+        return self.model.observe.call_args.kwargs
+
+    async def test_the_turn_takes_the_run_of_its_frames(self):
+        b, decode = self.batch(7)
+        self.assertEqual((b.frames[0].shape, decode.asked), ((4, 6, 3), 0))       # (the shape waits for nothing)
+        self.backend.frames_ahead(b.frames)
+        await self.infer(b.frames)
+        self.assertEqual(self.last()["ahead"], ("run", 7))
+        self.assertFalse(self.last()["reuse_vision"])
+        self.assertTrue(self.last()["act"])
+        self.assertEqual(decode.asked, 1)
+        self.model.sampling_state.assert_not_called()      # (nothing is read between the route and the action)
+        # the same frame again: nothing to run, and the turn reuses the tower's output
+        self.backend.frames_ahead(b.frames)
+        await self.infer(b.frames)
+        self.assertEqual(self.model.encode_ahead.call_count, 1)
+        self.assertTrue(self.last()["reuse_vision"])
+        self.assertNotIn("ahead", self.last())
+
+    async def test_an_image_the_decoder_does_not_take_is_the_official_ones(self):
+        b, _ = self.batch(7, taken=False)
+        self.backend.frames_ahead(b.frames)
+        await self.infer(b.frames)
+        self.assertEqual(self.last()["ahead"], ("run", 99))
+
+        def refuse(i):
+            raise ValueError("Invalid observation JPEG")
+        b, _ = self.batch(8, taken=False, official=refuse)
+        with self.assertLogs(ora.__name__, level="WARNING"):
+            self.backend.frames_ahead(b.frames)
+            with self.assertRaisesRegex(ValueError, "Invalid observation JPEG"):
+                await self.infer(b.frames)
+
+    async def test_frames_of_another_observation_are_not_taken(self):
+        a, b = self.batch(1)[0], self.batch(2)[0]
+        self.backend.frames_ahead(a.frames)
+        self.backend.frames_ahead(b.frames)
+        for frames in (a.frames, b.frames):                  # (the tower holds b's, and then a's)
+            await self.infer(frames)
+            self.assertNotIn("ahead", self.last())
+            self.assertFalse(self.last()["reuse_vision"])
+
+    async def test_other_cameras_a_failure_and_a_reset(self):
+        b, _ = self.batch(3, shape=(2, 2, 3))                # not the program's cameras: its general path
+        self.backend.frames_ahead(b.frames)
+        await self.infer(b.frames)
+        self.model.encode_ahead.assert_not_called()
+        run, self.model.encode_ahead.side_effect = self.model.encode_ahead.side_effect, RuntimeError("no")
+        b, _ = self.batch(4)
+        with self.assertLogs(ora.__name__, level="WARNING"):
+            self.backend.frames_ahead(b.frames)
+            await self.infer(b.frames)
+        self.assertNotIn("ahead", self.last())
+        self.assertFalse(self.last()["reuse_vision"])
+        self.model.encode_ahead.side_effect = run
+        b, _ = self.batch(5)
+        self.backend.frames_ahead(b.frames)
+        await self.session.reset()
+        await self.infer(b.frames)
+        self.assertNotIn("ahead", self.last())
+        self.assertFalse(self.last()["reuse_vision"])
+
+    async def test_a_turn_with_its_own_top_k_is_not_launched_ahead(self):
+        b, _ = self.batch(6)
+        await self.infer(b.frames, top_k=3)
+        self.assertNotIn("act", self.last())
+        self.assertEqual(self.model.act.call_args.kwargs["top_k"], 3)
+
+
+class PlainHeaderTest(unittest.TestCase):
+    def test_what_it_accepts_the_official_check_accepts(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("needs PIL")
+        import io
+        a = np.random.default_rng(0).integers(0, 256, (40, 56, 3), dtype=np.uint8)
+
+        def jpeg(image, **kw):
+            out = io.BytesIO()
+            Image.fromarray(image).save(out, "JPEG", **kw)
+            return out.getvalue()
+        plain = jpeg(a, quality=85)
+        for data in (plain, jpeg(a, quality=100, subsampling=0), jpeg(a, quality=30, optimize=True)):
+            self.assertTrue(provider.plain_header(data, (40, 56, 3)))
+        for data, shape in ((plain, (56, 40, 3)), (jpeg(a, progressive=True), (40, 56, 3)), (jpeg(a[..., 0]), (40, 56, 3)),
+                            (jpeg(a, comment=b"x"), (40, 56, 3)), (jpeg(a, exif=Image.Exif().tobytes() + b"x"), (40, 56, 3)),
+                            (b"", (40, 56, 3)), (b"\xff\xd8\xff", (40, 56, 3)), (a.tobytes(), (40, 56, 3))):
+            self.assertFalse(provider.plain_header(data, shape))
+        # every truncation and every changed byte of the header: accepted only where PIL opens it with that size
+        end = plain.index(b"\xff\xda") + 14
+        rng = np.random.default_rng(1)
+        cases = [plain[:n] for n in range(0, end)]
+        for i in range(end):
+            for v in rng.integers(0, 256, 4):
+                cases.append(plain[:i] + bytes([v]) + plain[i + 1:])
+        accepted = 0
+        for data in cases:
+            if provider.plain_header(data, (40, 56, 3)):
+                accepted += 1
+                with Image.open(io.BytesIO(data), formats=("JPEG",)) as im:
+                    self.assertEqual((im.mode, im.height, im.width), ("RGB", 40, 56))
+        self.assertGreater(accepted, 100)
 
 
 class DeviceFrameTest(unittest.TestCase):
