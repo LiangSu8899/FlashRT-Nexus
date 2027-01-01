@@ -58,8 +58,9 @@ class DeviceFrame:
 
     @property
     def tensor(self):
-        if self._tensor is None:
-            self.batch.finish()
+        batch = self.batch                  # (finish() lets go of it once the pixels are there)
+        if self._tensor is None and batch is not None:
+            batch.finish()
         return self._tensor
 
     @property
@@ -91,7 +92,11 @@ class FrameBatch:
                 got = self.decode.finish()
                 for i, f in enumerate(self.frames):
                     f._tensor = self.official(i) if got[i] is None else got[i]
-                self.decode = None
+                self.decode = self.official = None
+                for f in self.frames:       # a frame and its batch no longer hold each other: the frame's buffer is
+                    f.batch = None          # free when its last holder lets go, not at the interpreter's next
+                    #                         collection (until then the decoder made a new buffer per frame, each a
+                    #                         device allocation in the middle of serving)
 
 
 def plain_header(payload, shape) -> bool:

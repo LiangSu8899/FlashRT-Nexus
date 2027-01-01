@@ -336,6 +336,23 @@ class FramesAheadTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.last()["reuse_vision"])
         self.assertNotIn("ahead", self.last())
 
+    async def test_a_finished_batch_and_its_frames_do_not_hold_each_other(self):
+        """The decoder gives a frame's buffer out again once no one holds the frame (JpegRgb looks at the reference
+        count). A frame that kept its batch, which keeps its frames, would be let go only at the interpreter's next
+        collection, and the decoder would make a new buffer -- a device allocation -- for every frame until then."""
+        import gc
+        import weakref
+        gc.disable()
+        self.addCleanup(gc.enable)
+        b, decode = self.batch(7)
+        frame = b.frames[0]
+        self.assertEqual(int(frame.tensor[0, 0, 0]), 7)
+        self.assertIs(frame.batch, None)
+        self.assertEqual(int(frame.tensor[0, 0, 0]), 7)      # (taken again: nothing left to finish)
+        pixels = weakref.ref(decode.frames[0])
+        del decode.frames[:], decode, b, frame
+        self.assertIsNone(pixels())
+
     async def test_frames_sent_again_before_their_turn_are_reused_by_it(self):
         b, _ = self.batch(7)
         self.backend.frames_ahead(b.frames)                  # (a message that did not come to its turn)
