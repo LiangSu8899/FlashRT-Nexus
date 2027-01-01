@@ -195,6 +195,26 @@ class _DeviceJpegServer(StreamingInferenceServer):
             self._decoded[id(im)] = (im, sh, f)
         return True
 
+    def _event_message(self, context, event):
+        m = super()._event_message(context, event)
+        if self._ahead and m["type"] == "error" and m["message"].startswith("ProtocolError: "):
+            # the official decoder's refusal of an image, met on the worker: the client hears what it hears where the
+            # image is decoded before the turn
+            m.update(code="protocol_error", message=m["message"].removeprefix("ProtocolError: "))
+            self._refused = True
+        return m
+
+    async def _close_after_flush(self, websocket, outgoing, sender, *, task_done: bool = False) -> None:
+        refused, self._refused = self._refused, False
+        if not refused:
+            return await super()._close_after_flush(websocket, outgoing, sender, task_done=task_done)
+        try:
+            await self._wait_until_sent(outgoing, sender)
+        finally:
+            await websocket.close(code=1002, reason="streaming protocol error")
+
+    _refused = False
+
     def _observation_from_message(self, message, camera_shapes=None):
         if message.get("image_encoding") == "jpeg":
             images = tuple(message.get("images") or ())
