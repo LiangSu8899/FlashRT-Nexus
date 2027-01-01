@@ -267,7 +267,7 @@ the GPU with the official decoder's pixels (`--jpeg device`, the default on this
 | All requests, p99 / max | 64.4 / 125 ms | 65.1 / 97 ms |
 | First request of an episode (median) | 82 ms | 83 ms |
 | Model time per episode (median) | 2.8 s | 2.9 s |
-| Action chunks that arrived late (underflows), of 3600 | 30 (each episode's first) | 30 |
+| Action chunks that arrived late (underflows), of 3600 | 30 (one per episode) | 30 |
 | **Task success** | **24 / 30** | **22 / 30** |
 
 Per task (10 seeds each): count one into opaque box 10/10 and 10/10; in-hand transfer 8/10 and 8/10; turn mug right
