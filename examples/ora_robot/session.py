@@ -155,7 +155,8 @@ class OraFlashRtSession:
         if self.closed or [tuple(im.shape) for im in images] != [tuple(f.shape) for f in m.prep.frames]:
             return                                # (an episode with its own cameras: the model's general path)
         if v.holds(images):
-            return                                # the frame sent again: its tower output is there
+            self.ahead = None                     # the frame sent again: its tower output is there, and a turn on it
+            return                                # is timed from itself, not from a message that had no turn
         self.ahead = None
         v.clear()
         try:

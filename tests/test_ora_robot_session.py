@@ -336,6 +336,15 @@ class FramesAheadTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.last()["reuse_vision"])
         self.assertNotIn("ahead", self.last())
 
+    async def test_frames_sent_again_before_their_turn_are_reused_by_it(self):
+        b, _ = self.batch(7)
+        self.backend.frames_ahead(b.frames)                  # (a message that did not come to its turn)
+        self.backend.frames_ahead(b.frames)
+        await self.infer(b.frames)
+        self.assertEqual(self.model.encode_ahead.call_count, 1)
+        self.assertTrue(self.last()["reuse_vision"])
+        self.assertNotIn("ahead", self.last())               # (the turn is not timed from the earlier message)
+
     async def test_an_image_the_decoder_does_not_take_is_the_official_ones(self):
         b, _ = self.batch(7, taken=False)
         self.backend.frames_ahead(b.frames)
