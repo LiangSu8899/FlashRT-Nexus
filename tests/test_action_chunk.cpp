@@ -372,6 +372,19 @@ static void test_hold_last() {
           "exhaustion with nothing ready re-emits the held action");
     CHECK(mode.action_step() == 4 && mode.emitted_actions() == 4,
           "held emission advances the grid and counts as emitted");
+
+    /* The same refill now completes, but its output cannot be read. */
+    g_last_event->remaining = 0;
+    fx.model.get_output = [](void*, uint32_t, void*, uint64_t, uint64_t*, int) {
+        return int(CAP_ERR_ARG);
+    };
+    std::memset(out, 0, sizeof(out));
+    CHECK(mode.next_action(out, sizeof(out), &written) ==
+              nexus::ActionChunkState::kError && mode.last_error() == CAP_ERR_ARG,
+          "a failed refill is not a deadline miss");
+    CHECK(out[0] == 0 && mode.action_step() == 4 &&
+              mode.emitted_actions() == 4 && mode.held_actions() == 1,
+          "a failed refill emits no held action and leaves the grid alone");
 }
 
 /* ---- blocking sync verb -------------------------------------------------- */
