@@ -64,7 +64,7 @@ class AwakeTest(unittest.TestCase):
             for _ in range(50):
                 try:
                     gone = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] == "Z"
-                except FileNotFoundError:
+                except (FileNotFoundError, ProcessLookupError):
                     gone = True
                 if gone:
                     break
