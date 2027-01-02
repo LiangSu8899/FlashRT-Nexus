@@ -10,9 +10,10 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
 
 ## Layout
 
-- `serve.py`: the official `StreamingInferenceServer` with this backend. The cameras' JPEGs are decoded
-  concurrently ahead of the official parser, which then finds each image already decoded by the same function,
-  byte for byte.
+- `serve.py`: the official `StreamingInferenceServer` with this backend. The cameras' JPEGs are decoded ahead of
+  the official parser, which then finds each image already decoded: on the GPU by FlashRT's decoder where the
+  card's library has it (the frames stay on the device; its pixels are libjpeg's, the official decoder's bit for
+  bit), else by the official function, the cameras concurrently (`--jpeg`).
 - `session.py`: `OraFlashRtBackend`, the episode backend the official server drives. One episode is one resident
   model sequence. Every turn runs on one worker thread that owns the model and its graphs.
 - `fleet.py`: `OraFleetBackend`, the same for several robots at once (`--robots N`): the official protocol over
@@ -72,10 +73,11 @@ the other robots' stages like reasoning. A policy served without its drafter dec
 
 - FlashRT with `libflashrt_hybrid_sm120.so` built for SM 12.0 (FlashRT `docs/ora_rtx_sm120.md`), with
   `libflashrt_hybrid_sm110.so` and the `thor-fa4` extra on Jetson AGX Thor (`docs/ora_thor_sm110.md`), with
+  `libflashrt_hybrid_sm100.so` and the `thor-fa4` extra on a B200 (`docs/ora_b200_sm100.md`), with
   `libflashrt_hybrid_sm90.so` on an H100 / H200 (`docs/ora_rtx_sm90.md`), or with `libflashrt_hybrid_sm80.so` on an
   A100 / A800 (`docs/ora_rtx_sm80.md`); `provider.ora_model` picks the program by the card.
-- The `Amazon-FAR/Ora-NVFP4` policy and `Amazon-FAR/Ora-DFlash2-NVFP4` drafter; on an H100 / H200 also the
-  `Amazon-FAR/Ora-FP8` and `Amazon-FAR/Ora-DFlash2-FP8` pair of the official Hopper stacks.
+- The `Amazon-FAR/Ora-NVFP4` policy and `Amazon-FAR/Ora-DFlash2-NVFP4` drafter; on a B200 and on an H100 / H200 also
+  the `Amazon-FAR/Ora-FP8` and `Amazon-FAR/Ora-DFlash2-FP8` pair.
 - An Ora checkout (the `ora` package: the official server, protocol and harness).
 
 ## Run
@@ -93,7 +95,22 @@ wheel of the official environment installs one.)
 The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-up turns have run. Options:
 - `--no-graphs`: eager turns;
 - `--no-speculate`: no speculative re-sent turn;
+- `--jpeg device|nvjpeg|host`: where the cameras' JPEGs are decoded. `device` (the default where the card's
+  FlashRT library has the decoder: SM 10.0): on the GPU, entropy decode included, with the pixels of the official
+  decoder bit for bit; an image that is not a plain baseline JPEG goes to the official decoder. `nvjpeg`: nvJPEG
+  through torchvision, whose chroma upsampling and IDCT are not libjpeg's (the pixels differ: on hard chroma edges
+  by up to half the range). `host`: the official decoder, the cameras concurrently (the default elsewhere);
 - `--serial-jpeg`: the official one-after-another decode;
+- `--frames-ahead`, `--act-ahead`, `--awake` (off by default): the host's part of a robot's request beside the
+  device's work instead of between its stages; the tokens and actions are the same bits.
+  `--frames-ahead` (one robot, `--jpeg device`): the decode of an observation's frames is launched the moment the
+  message is read, and the worker takes them on to the vision tower; the message's admission, its accepted answer,
+  the turn's hand-over to the worker and its token ids are done meanwhile;
+  `--act-ahead`: the action program is launched as soon as its route is read, and the turn's bookkeeping behind it
+  (FlashRT `OraRtx.host_ahead`);
+  `--awake`: while a robot is connected, a process of idle priority per serving thread keeps the thread's core from
+  resting between two requests (`flashrt_nexus/awake.py`: a core each); what the host does for a request otherwise
+  starts on a core that has just woken up;
 - `--action-temperature`, `--action-top-k`, `--text-temperature` (0: greedy text), `--text-top-k`,
   `--max-context-tokens`, `--max-text-tokens` (the most tokens of one reasoning turn or chat reply, 2048).
 
@@ -120,7 +137,7 @@ python <FlashRT-Nexus>/examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafte
 `--robots N` serves N concurrent episodes from the one model (`fleet.py`): a session of episode state per robot, and
 the stage scheduler of `flashrt_nexus` decides between units of work (observe, action tokens, one reasoning round)
 which robot's turn runs next: action requests by deadline, reasoning one round at a time, action turns of several
-robots in shared weight passes. One RTX PRO 6000 Blackwell Server Edition, reference station in real time, median
+robots in shared weight passes -- and, on a B200, their steady observations too (`--batch-observe`). One RTX PRO 6000 Blackwell Server Edition, reference station in real time, median
 action request latency and chunks the station counts late per episode (of 119):
 
 | Robots | This example | Ora SGLang | Ora TensorRT-LLM (a process per robot) |
@@ -236,6 +253,36 @@ above.
 | First request of an episode (median) | 253 ms | 162 ms | 1.56x |
 | Model time per episode (median) | 11.9 s | 6.1 s | 1.94x |
 | **Task success** | **12 / 15** | **12 / 15** | |
+
+### B200
+
+One B200 in a cloud container, FlashRT's SM 10.0 path (FlashRT `docs/ora_b200_sm100.md`) with the mixed NVFP4 pair;
+the station in real time with GPU rendering, seeds 0-9 x 3 tasks (30 episodes). The cameras' JPEGs are decoded on
+the GPU with the official decoder's pixels (`--jpeg device`, the default on this card).
+
+| | FlashRT native + this session (the defaults) | with the FP8 x BF16 rows kernel on the verification rounds alone (`FRT_SM100_UMMA_E4M3_MIN_ROWS=13`) |
+|---|---|---|
+| Action request, p50 / p95 | **21.1 / 22.5 ms** | 22.1 / 23.6 ms |
+| Request with reasoning text, p50 / p90 | **58.5 / 74.0 ms** | 60.9 / 75.3 ms |
+| All requests, p99 / max | 64.4 / 125 ms | 65.1 / 97 ms |
+| First request of an episode (median) | 82 ms | 83 ms |
+| Model time per episode (median) | 2.8 s | 2.9 s |
+| Action chunks that arrived late (underflows), of 3600 | 30 (one per episode) | 30 |
+| **Task success** | **24 / 30** | **22 / 30** |
+
+Per task (10 seeds each): count one into opaque box 10/10 and 10/10; in-hand transfer 8/10 and 8/10; turn mug right
+side up 6/10 and 4/10. A reasoning turn's text takes 1.7 ms and 3.3 ms per verify round (8.7 tokens a round in these
+episodes). This run's host was a quiet one; on a busy host a request takes 27 to 30 ms, and 21 to 23 ms again with
+`--frames-ahead --act-ahead --awake`.
+
+Several robots on this card (`--robots N`, virtual robots on the station's clock; request to action p50 / p99 over
+the time all of them are there, on a busy host): 4 robots 30.8 / 41.1 ms; 8 robots 44.2 / 66.0 ms; 9 robots 55.0 /
+81.1 ms, the most that keep the station's 100 ms in every chunk; 11 robots 95.1 / 137 ms, the most that are answered
+within the control period in every chunk; 12 robots 151 / 182 ms, 86 % within the period. With the `abc-sim` cameras
+11 robots keep the 100 ms (55.9 / 86.3 ms), 12 the period (73.2 / 120 ms), and 14 have a median of 148 ms with 72 %
+inside the period. Steady observations of robots that wait together, their action turns and the tails after them
+share their weight passes here, with the bits of each robot's own turn. The table, next to the numbers SGLang
+publishes for this card: [`docs/fleet_admission.md`](../../docs/fleet_admission.md).
 
 ### Jetson AGX Thor
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 import time
 
 from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEvent, BackendRouteEvent,
@@ -79,8 +80,12 @@ class OraFleetSession:
             sched.cancel(st)             # not the predicted frame: undo it before this request's turn
             self.stats["spec_cancelled"] += 1
         if turn is None:                 # (behind a predicted turn still in flight: it gets this turn's class)
-            turn = lease.submit(self._turn(observation, emit), a, "observe", "observe_rest",
-                                on_done=lambda t: emit(_DONE))
+            # a steady observation with no predicted turn pending may run with other robots' observations: its
+            # first stage is then the host-side arrival step, which needs no session bound
+            share = st is None and self.spec is None and b.provider.can_share(self.client, **self._request(observation))
+            turn = lease.submit(self._turn(observation, emit, share), a, "arrive" if share else "observe",
+                                "arrive" if share else "observe_rest", on_done=lambda t: emit(_DONE),
+                                bound=not share)
         while True:
             ev = await q.get()
             if ev is _DONE:
@@ -293,10 +298,11 @@ class OraFleetSession:
         return (yield from self.b.provider.turn(self.b.fleet, self.client, emit=lambda kind, **f: None,
                                                 prefill=suffix, **self._request(prefill.observation)))
 
-    def _turn(self, obs: StreamingObservation, emit):
-        """One request: the predicted turn if it is this one, else the provider's turn with its events translated."""
+    def _turn(self, obs: StreamingObservation, emit, share: bool = False):
+        """One request: the predicted turn if it is this one, else the provider's turn with its events translated.
+        share: the turn's first stage runs without the session bound (no predicted turn is pending)."""
         self.lease.check()
-        if self._take(obs, emit):
+        if not share and self._take(obs, emit):
             return "action"
         answered = False
 
@@ -308,7 +314,8 @@ class OraFleetSession:
             else:
                 self._event(emit, kind, f)
         try:
-            return (yield from self.b.provider.turn(self.b.fleet, self.client, emit=out, **self._request(obs)))
+            return (yield from self.b.provider.turn(self.b.fleet, self.client, emit=out, session=self.lease.session,
+                                                    share_observe=share, **self._request(obs)))
         except Exception as e:
             if not answered:
                 raise
@@ -323,13 +330,14 @@ class OraFleetBackend(MediaCapabilities):
 
     def __init__(self, model, robots: int = 2, budget_ms: float = 100.0, period_ms: float = 1000 * 5 / 30,
                  phase_hold_ms: float = 60.0, turnaround_ms: float = 12.0, startup_ms: float = 37.0,
-                 speculate: bool = True, batch: bool = True, log_text: bool = True, host=None):
+                 speculate: bool = True, batch: bool = True, log_text: bool = True, host=None,
+                 batch_observe: bool = True):
         """budget_ms: an action chunk is due this long after its request arrives here (the reference station needs
         it 340/3 ms after the previous chunk started; the observation takes ~12 ms from there to here).
         turnaround_ms, startup_ms: first values of a robot's clock (flashrt_nexus/robot_clock.py), measured per
         robot from then on."""
         self.m, self.robots, self.speculate, self.host = model, robots, speculate, host
-        self.provider = OraProvider(model, robots, batch=batch, log_text=log_text)
+        self.provider = OraProvider(model, robots, batch=batch, log_text=log_text, batch_observe=batch_observe)
         self.fleet = Fleet(self.provider, robots, DeadlinePolicy(budget_ms=budget_ms), period_ms=period_ms,
                            budget_ms=budget_ms, phase_hold_ms=phase_hold_ms, turnaround_ms=turnaround_ms,
                            startup_ms=startup_ms, share=batch)
@@ -356,6 +364,10 @@ class OraFleetBackend(MediaCapabilities):
     def on_worker(self, fn):
         """Run fn() on the worker thread (it owns the model), bound to a session; blocking."""
         return self.fleet.on_worker(fn)
+
+    def worker(self) -> int:
+        """The native id of the thread the model's stages run on."""
+        return self.fleet.on_worker(threading.get_native_id)
 
     async def open_session(self, context: EpisodeContext) -> OraFleetSession:
         s = OraFleetSession(self, context, self.fleet.take())

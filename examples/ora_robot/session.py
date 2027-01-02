@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures as cf
 import logging
+import threading
 import time
 
 import numpy as np
@@ -41,12 +42,12 @@ from ora.inference.streaming.backend import (BackendActionResult, BackendDebugEv
 
 if __package__:
     from .media import media_tokens
-    from .provider import (TextDisplay, VisionCandidate, check_text_top_k, model_request, request_text_options,
-                           same_request)
+    from .provider import (TextDisplay, VisionCandidate, check_text_top_k, model_frames, model_request,
+                           request_text_options, same_request)
 else:   # run as a file
     from media import media_tokens
-    from provider import (TextDisplay, VisionCandidate, check_text_top_k, model_request, request_text_options,
-                          same_request)
+    from provider import (TextDisplay, VisionCandidate, check_text_top_k, model_frames, model_request,
+                          request_text_options, same_request)
 
 _LOG = logging.getLogger(__name__)
 _DONE = object()
@@ -95,6 +96,8 @@ class OraFlashRtSession:
         self.counts = dict(spec_hits=0, spec_misses=0, spec_text=0)
         self.last_text = None
         self.chat_active = False  # an operator chat is under way: its next message is text alone
+        self.ahead = None         # frames in the vision tower before their turn: (frames, the model's handle, start)
+        self.act_ahead = bool(getattr(model, "host_ahead", False) is True)    # observe() launches the action program
         self.m.reset()
 
     # ------------------------------------------------------------------------------------------ official protocol
@@ -144,6 +147,32 @@ class OraFlashRtSession:
         self.closed = True
 
     # ------------------------------------------------------------------------------------------ worker thread
+    def _encode_ahead(self, images):
+        """An observation has arrived and its frames are being decoded (provider.FrameBatch): the rest of the decode
+        and the vision tower on them, while the server takes the message to its turn. Nothing of the episode is
+        touched; whether the turn comes, and with these frames, is seen in _frames_of."""
+        v, m = self.vision, self.m
+        if self.closed or [tuple(im.shape) for im in images] != [tuple(f.shape) for f in m.prep.frames]:
+            return                                # (an episode with its own cameras: the model's general path)
+        if v.holds(images):
+            self.ahead = None                     # the frame sent again: its tower output is there, and a turn on it
+            return                                # is timed from itself, not from a message that had no turn
+        self.ahead = None
+        v.clear()
+        try:
+            frames, t0 = model_frames(images), time.perf_counter()
+            self.ahead = (images, m.encode_ahead(frames), t0)
+            v.keep(images)
+        except Exception:                         # the turn takes its frames itself, and raises what there is to raise
+            _LOG.warning("Ora frames could not be encoded ahead of their turn", exc_info=True)
+
+    def _frames_of(self, images) -> tuple:
+        """(the frames are the tower's last ones, the handle of their run ahead of this turn, its start)."""
+        held, self.ahead = self.ahead, None
+        if held is not None and len(held[0]) == len(images) and all(a is b for a, b in zip(held[0], images)):
+            return False, *held[1:]
+        return self.vision.matches(images), None, None
+
     def _reset(self):
         # The single worker has finished any queued prediction. Its capsule belongs to the old episode.
         self.spec = None
@@ -152,6 +181,7 @@ class OraFlashRtSession:
         self.chat_active = False
         self.m.reset()
         self.vision.clear()
+        self.ahead = None
         self.physical = 0
 
     def _drop_prediction(self):
@@ -186,8 +216,8 @@ class OraFlashRtSession:
         self._drop_prediction()
         suffix = self.host.get().authored_suffix(prefill.reasoning, m.max_text)
         req = model_request(prefill.observation, self.ctx)
-        reuse = self.vision.matches(req["images"])
-        m.observe(req["images"], req["state"], prompt=self.ctx.prompt if m.opening else None, timing={},
+        reuse = self._frames_of(req["images"])[0]
+        m.observe(model_frames(req["images"]), req["state"], prompt=self.ctx.prompt if m.opening else None, timing={},
                   reuse_vision=reuse, other_cameras=True)
         if not reuse:
             self.vision.keep(req["images"])
@@ -207,8 +237,9 @@ class OraFlashRtSession:
                                   None)
             used = m.sampling_state()
             tm = {}
-            reuse = self.vision.matches(req["images"])     # (a chat message of text alone encoded no frames)
-            route = m.observe(req["images"], req["state"], timing=tm, reuse_vision=reuse, other_cameras=True)
+            reuse = self._frames_of(req["images"])[0]      # (a chat message of text alone encoded no frames)
+            route = m.observe(model_frames(req["images"]), req["state"], timing=tm, reuse_vision=reuse,
+                              other_cameras=True)
             if not reuse:
                 self.vision.keep(req["images"])
             if m.L.is_action(route):
@@ -286,9 +317,14 @@ class OraFlashRtSession:
             route = m.observe(None, None, timing=tm, text=chat.text,
                               reply="think" if chat.enable_thinking else "direct")
         else:
-            reuse = self.vision.matches(req["images"])
+            reuse, ahead, t_ahead = self._frames_of(req["images"])
             kw = {} if chat is None else dict(text=chat.text, reply="think" if chat.enable_thinking else "direct")
-            route = m.observe(req["images"], req["state"], prompt=self.ctx.prompt if m.opening else None, timing=tm,
+            if ahead is not None:                     # the turn began when its frames went to the tower
+                kw["ahead"], t0 = ahead, t_ahead
+            if self.act_ahead and chat is None and not _own_k(m, req):
+                kw["act"] = True
+            route = m.observe(model_frames(req["images"]), req["state"], prompt=self.ctx.prompt if m.opening else None,
+                              timing=tm,
                               reuse_vision=reuse, other_cameras=True, **kw)
             if not reuse:
                 self.vision.keep(req["images"])
@@ -296,7 +332,7 @@ class OraFlashRtSession:
         prepare_ms = (time.perf_counter() - t0) * 1e3 - tm["vision_ms"] - tm["prefill_ms"] - tm["route_ms"]
         if L.is_action(route):
             emit(BackendRouteEvent(Route.ACTION, route))
-            used_temp, used_slot = m.sampling_state()
+            used = None if self.act_ahead else m.sampling_state()
             r = m.act(timing=tm, **_own_k(m, req))
             self.physical += 7
             self.chat_active = False                  # an action turn ends an operator chat
@@ -306,7 +342,8 @@ class OraFlashRtSession:
                           graph_ms=tm["vision_ms"] + tm["prefill_ms"] + tm["route_ms"] + tm["action_ms"],
                           vision_reused=float(reuse), total_ms=total)
             emit(BackendActionResult(token_ids=tuple(r.tokens), actions=r.actions, timing=timing))
-            self._debug(emit, r, (used_temp, used_slot), m.sampling_state(), total, reuse, timing)
+            used, nxt = m.act_sampling() if self.act_ahead else (used, m.sampling_state())
+            self._debug(emit, r, used, nxt, total, reuse, timing)
             return
         if route == L.done:               # task done as the route token: that event alone, as the official backends
             emit(BackendTaskDoneEvent(route))
@@ -377,12 +414,25 @@ class OraFlashRtBackend(MediaCapabilities):
         self.speculate = speculate
         self.host = host
         self.ex = cf.ThreadPoolExecutor(1, thread_name_prefix="ora-turns")
+        self.live = None                 # the episode last opened
 
     @property
     def action_temperature_max(self):
         return 1.0
 
     async def open_session(self, context: EpisodeContext) -> OraFlashRtSession:
-        return await asyncio.get_running_loop().run_in_executor(
+        self.live = await asyncio.get_running_loop().run_in_executor(
             self.ex, lambda: OraFlashRtSession(self.m, context, self.ex, self.speculate, self.host,
                                                              self.text_top_k_max))
+        return self.live
+
+    def worker(self) -> int:
+        """The native id of the thread the turns run on."""
+        return self.ex.submit(threading.get_native_id).result()
+
+    def frames_ahead(self, images):
+        """The server has an observation's frames under way on the device (provider.FrameBatch) and is about to admit
+        the message: the worker takes them to the vision tower meanwhile. From the event loop; does not block."""
+        s = self.live
+        if s is not None and not s.closed:
+            self.ex.submit(s._encode_ahead, images)
