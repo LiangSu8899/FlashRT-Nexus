@@ -3,6 +3,7 @@ No Ora, checkpoints or GPU."""
 import asyncio
 import enum
 import importlib.util
+import subprocess
 import sys
 import threading
 import time
@@ -929,6 +930,30 @@ class SharedObservationTest(unittest.IsolatedAsyncioTestCase):
         await self.infer(a, obs(20))                         # ... and the robots go on
         self.assertEqual(self.b.sched.measured.get("tailx2", 0) + self.b.sched.measured.get("tailx3", 0), 1)
 
+    async def test_the_loaded_model_says_whether_its_observations_are_shared(self):
+        """The program's class can share observations, the model that was loaded takes none (the B200 program with
+        the unquantized pair and its switch off): every observation is an ordinary turn, every tail its own
+        session's, and the action turns share their passes as before."""
+        def none(self, sessions, *a, **k):
+            raise AssertionError("a shared observation on a model that takes none")
+        self.model_class = type("OwnObservationsModel", (SharingModel,), {
+            "tail_batch_exact": True, "observe_batch_ok": lambda self, n: False, "observe_batch": none})
+        a, b, c = await self.start(lambda s: "action")
+        self.assertEqual(self.b.fleet.shared, {"act": (2, 3, 4)})
+        self.assertEqual((self.b.provider.obs_sizes, self.b.provider.tail_sizes), ((), ()))
+        await self.infer(a, obs(1))
+        await self.infer(b, obs(2))
+        n = len(self.m.log)
+        ea, eb = await self.together(c, (a, b))
+        log = [x for x in self.m.log[n:] if x[0] != "c"]
+        self.assertLessEqual({("a", "observe", 10), ("b", "observe", 11)}, set(log))
+        self.assertFalse([x for x in log if x[0] in ("observe batch", "tail batch")])
+        self.assertTrue([x for x in log if x[0] == "batch" and {"a", "b"} <= set(x[1])])
+        self.assertLessEqual({("a", "tail"), ("b", "tail")}, set(log))
+        self.assertEqual((ea[1].kw["actions"], eb[1].kw["actions"]), (["a"], ["b"]))
+        self.assertEqual((ea[1].kw["timing"]["observed_with"], eb[1].kw["timing"]["observed_with"]), (1.0, 1.0))
+        self.assertEqual((a.slot["observed"], b.slot["observed"], a.slot["acted"], b.slot["acted"]), (2, 2, 2, 2))
+
     async def test_a_steady_observation_alone_is_an_ordinary_turn(self):
         a, b, c = await self.start(lambda s: "action")
         await self.infer(a, obs(1))
@@ -1131,11 +1156,42 @@ class SharedObservationsByProgram(unittest.TestCase):
         self.assertEqual([ask("off", p) for p in (Exact, ByBuild, Without)], [False, False, False])
 
 
+class CheckpointPairsByCard(unittest.TestCase):
+    """targets.py: the checkpoint pairs a card is served with, the default first, as a launcher reads them."""
+    FILE = ROOT / "examples" / "ora_robot" / "targets.py"
+    ROWS = {(12, 0): ("sm120", "mixed"), (11, 0): ("sm110", "mixed"), (10, 0): ("sm100", "mixed", "fp8", "bf16"),
+            (9, 0): ("sm90", "fp8", "mixed"), (8, 0): ("sm80", "mixed")}
+
+    def shell(self, cap):
+        return subprocess.run([sys.executable, str(self.FILE), cap], capture_output=True, text=True)
+
+    def test_the_library_then_the_pairs_of_every_card(self):
+        for cap, row in self.ROWS.items():
+            out = self.shell(f"{cap[0]}.{cap[1]}")
+            self.assertEqual((out.returncode, out.stdout.split()), (0, list(row)), cap)
+
+    def test_the_unquantized_pair_is_the_b200s_and_no_cards_default(self):
+        spec = importlib.util.spec_from_file_location("targets_pairs", self.FILE)
+        targets = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = targets                  # (dataclasses look the module up while it is executed)
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        spec.loader.exec_module(targets)
+        self.assertEqual({t.capability: (t.library, *t.precisions) for t in targets.TARGETS}, self.ROWS)
+        self.assertEqual([t.capability for t in targets.TARGETS if "bf16" in t.precisions], [(10, 0)])
+        self.assertEqual({t.precisions[0] for t in targets.TARGETS}, {"mixed", "fp8"})
+        self.assertEqual(targets.target_for((10, 0)).precisions[0], "mixed")
+
+    def test_a_card_without_a_program_is_refused_by_name(self):
+        out = self.shell("10.3")
+        self.assertEqual((out.returncode, out.stdout), (1, ""))
+        self.assertIn("no FlashRT Ora program for SM 10.3", out.stderr)
+
+
 class ProgramByCard(unittest.TestCase):
     """provider.ora_model: the FlashRT program follows the card's architecture exactly (the hybrid libraries are
     built for sm_120a, sm_110a, sm_100a, sm_90a and sm_80, not for their neighbours)."""
 
-    def model(self, cap):
+    def model(self, cap, *given, **options):
         spec = importlib.util.spec_from_file_location("provider_by_card", ROOT / "examples" / "ora_robot" / "provider.py")
         mod = importlib.util.module_from_spec(spec)
         with patch.object(sys, "path", [str(ROOT / "examples" / "ora_robot"), *sys.path]):
@@ -1152,12 +1208,23 @@ class ProgramByCard(unittest.TestCase):
         sm110 = types.ModuleType("flash_rt.models.ora.pipeline_thor")
         sm110.OraThor = lambda *a, **k: "OraThor"
         sm100 = types.ModuleType("flash_rt.models.ora.pipeline_sm100")
-        sm100.OraSm100 = lambda *a, **k: "OraSm100"
+        sm100.OraSm100 = lambda *a, **k: ("OraSm100", a, k) if given else "OraSm100"
         mods = {"torch": torch, "flash_rt": Mock(), "flash_rt.models": Mock(), "flash_rt.models.ora": Mock(),
                 sm120.__name__: sm120, sm80.__name__: sm80, sm90.__name__: sm90, sm110.__name__: sm110,
                 sm100.__name__: sm100}
         with patch.dict(sys.modules, mods):
-            return mod.ora_model("policy", "drafter")
+            return mod.ora_model(*(given or ("policy", "drafter")), **options)
+
+    def test_the_program_is_given_the_checkpoints_and_no_precision(self):
+        """Which pair a directory holds is in its config.json, the program's to read: the unquantized release goes
+        to the B200 program as the quantized pairs do, and nothing here names a precision."""
+        cameras = [(540, 960), (360, 640), (360, 640)]
+        for pair in ("NVFP4", "FP8", "BF16"):
+            policy, drafter = Path(f"models/Ora-{pair}"), Path(f"models/Ora-DFlash2-{pair}")
+            program, args, options = self.model((10, 0), policy, drafter, camera_shapes=cameras, max_seq=32768,
+                                                max_turn_rows=4096)
+            self.assertEqual((program, args), ("OraSm100", (policy, drafter)), pair)
+            self.assertEqual(options, dict(camera_shapes=cameras, device="cuda", max_seq=32768, max_turn_rows=4096))
 
     def test_each_architecture_gets_its_program(self):
         self.assertEqual(self.model((12, 0)), "OraRtx")

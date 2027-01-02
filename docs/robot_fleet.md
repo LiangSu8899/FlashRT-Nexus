@@ -177,7 +177,7 @@ reasons takes 56 ms, as any other.
 
 Four episodes on one model take 16.9 GiB of GPU memory (one: 14.7 GiB).
 
-One B200 (FlashRT's SM 10.0 path, the mixed NVFP4 pair; a busy host), steady observations shared
+One B200 (FlashRT's SM 10.0 path, the mixed NVFP4 pair first; a busy host), steady observations shared
 (`--batch-observe auto`). One server with room for 24 robots, then N virtual robots on the station's clock, 150
 chunks each (240 from 14 robots on), one N after the other; every row over the time all N are there. Request to
 action p50 / p99 and the share of the action requests answered within a period / within 100 ms, `real` cameras and
@@ -208,6 +208,28 @@ thirteen inside the period in every chunk (95.8 / 137 ms). On a quiet host one r
 eight 34 / 57 ms instead of 44 / 66. The chunk that carries a reasoning turn waits behind the action turns that are
 due (the `TEXT` class above): 0.11 s with one robot, 0.12 to 0.3 s with two to four, a median of 0.5 to 1.1 s with
 eight to twelve.
+
+The unquantized release on the same card (`--policy <Ora-BF16> --drafter <Ora-DFlash2-BF16>`, nothing else in the
+command changes; the same host, `real` cameras, one server with room for 24 robots):
+
+| Robots | p50 / p99 | within a period / within 100 ms | requests a second |
+|---|---|---|---|
+| 1 | 39.8 / 46.3 ms | 100 % / 100 % | 6 |
+| 2 | 40.4 / 57.7 ms | 100 % / 100 % | 12 |
+| 4 | **46.3 / 67.4 ms** | **100 % / 100 %** | 24 |
+| 5 | 69.3 / 98.3 ms | 100 % / 99.3 % | 29 |
+| 6 | **88.9 / 136 ms** | **100 %** / 71.1 % | 35 |
+| 7 | 144 / 169 ms | 96.6 % / 0.8 % | 39 |
+| 8 | 180 / 195 ms | 15.0 % / 0 % | 39 |
+| 12 | 287 / 323 ms | 0 % / 0 % | 40 |
+
+Six robots are answered within the period in every chunk and four within the station's 100 ms; seven are inside
+the period in 97 %. One robot takes 33.5 / 35.6 ms with `--frames-ahead --act-ahead --awake` and 32.6 / 33.4 ms on
+a quiet host. This pair's observations, action turns and tails share their passes like the quantized pairs' (with
+six robots 58 % of the observations in pairs and 13 % in threes, with eight 63 % in fours), every robot with the
+bits of its own turn; FlashRT's `FRT_SM100_BF16_OBS_BATCH=0` gives every observation of this pair a pass of its
+own, and the server then shares the action turns alone. The server holds 22.0 GiB with one robot and 60.0 GiB
+with room for twenty-four.
 
 How the fleet got there (earlier builds of the program, each number its own run's): before observations were
 shared, 6 robots 58.7 / 99.4 / 148 ms (95 % inside 100 ms) and 38.7 / 65.7 / 91.4 ms (99.8 %); 7 robots 84.8 / 206 /

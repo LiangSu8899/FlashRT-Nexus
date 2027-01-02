@@ -22,7 +22,8 @@ speculative text; FlashRT `docs/ora_rtx_sm120.md`). Stations and clients connect
   request as a turn of those stages, with no protocol in it.
 - `targets.py`: the cards FlashRT serves Ora on, one row per GPU architecture: its program, its kernel library and
   the checkpoint pairs measured on it. `provider.ora_model` loads the row's program; a launcher asks from the shell
-  (`python targets.py 9.0` prints `sm90 fp8 mixed`).
+  (`python targets.py 9.0` prints `sm90 fp8 mixed`, `python targets.py 10.0` `sm100 mixed fp8 bf16`: the default
+  first).
 - `robots.py`: virtual robots on a chunk-playing robot's clock, with recorded observation streams or drawn frames
   (a load generator for any Ora streaming server).
 - `protocol_probe.py`: the protocol's turns against any Ora streaming server (decode options, proprioception
@@ -77,7 +78,9 @@ the other robots' stages like reasoning. A policy served without its drafter dec
   `libflashrt_hybrid_sm90.so` on an H100 / H200 (`docs/ora_rtx_sm90.md`), or with `libflashrt_hybrid_sm80.so` on an
   A100 / A800 (`docs/ora_rtx_sm80.md`); `provider.ora_model` picks the program by the card.
 - The `Amazon-FAR/Ora-NVFP4` policy and `Amazon-FAR/Ora-DFlash2-NVFP4` drafter; on a B200 and on an H100 / H200 also
-  the `Amazon-FAR/Ora-FP8` and `Amazon-FAR/Ora-DFlash2-FP8` pair.
+  the `Amazon-FAR/Ora-FP8` and `Amazon-FAR/Ora-DFlash2-FP8` pair; on a B200 also the unquantized release,
+  `Amazon-FAR/Ora-BF16` with `Amazon-FAR/Ora-DFlash2-BF16`. The program reads which pair a directory holds from
+  the checkpoint's `config.json`: the server takes the two directories and no precision.
 - An Ora checkout (the `ora` package: the official server, protocol and harness).
 
 ## Run
@@ -91,6 +94,14 @@ python <FlashRT-Nexus>/examples/ora_robot/serve.py --policy <Ora-NVFP4> --drafte
 
 (`python -m examples.ora_robot.serve` works too where no other `examples` package is installed; the TensorRT-LLM
 wheel of the official environment installs one.)
+
+The other pairs of a card are served by the same command with their directories, for one robot or several; on a
+B200 the unquantized release:
+
+```bash
+python <FlashRT-Nexus>/examples/ora_robot/serve.py --policy <Ora-BF16> --drafter <Ora-DFlash2-BF16> --port 23171 \
+  --camera base_0_rgb=450x600 --camera left_wrist_0_rgb=450x600 --camera right_wrist_0_rgb=450x600
+```
 
 The server prints `ORA_NATIVE_READY` once the graphs are captured and the warm-up turns have run. Options:
 - `--no-graphs`: eager turns;
@@ -283,6 +294,26 @@ within the control period in every chunk; 12 robots 151 / 182 ms, 86 % within th
 inside the period. Steady observations of robots that wait together, their action turns and the tails after them
 share their weight passes here, with the bits of each robot's own turn. The table, next to the numbers SGLang
 publishes for this card: [`docs/fleet_admission.md`](../../docs/fleet_admission.md).
+
+The unquantized release (`Ora-BF16` with `Ora-DFlash2-BF16`, every weight product on BF16 weights) on the same card
+and station, the same 30 episodes, on a busy host:
+
+| | FlashRT native + this session |
+|---|---|
+| Action request, p50 / p95 | 40.0 / 41.8 ms |
+| Request with reasoning text, p50 / p90 | 98.6 / 115.7 ms |
+| First request of an episode (median) | 139 ms |
+| Model time per episode (median) | 5.2 s |
+| Action chunks that arrived late (underflows), of 3600 | 140 |
+| **Task success** | **23 / 30** |
+
+Per task: count one into opaque box 10/10; in-hand transfer 8/10; turn mug right side up 5/10. A virtual robot's
+request takes 39.8 / 46.3 ms (p50 / p99) on that host, 33.5 / 35.6 ms with `--frames-ahead --act-ahead --awake` and
+32.6 / 33.4 ms on a quiet host (SGLang publishes 43.3 / 47.9 ms for this pair on this card). Several robots, on the
+busy host: 4 robots 46.3 / 67.4 ms, the most that keep the station's 100 ms in every chunk (5 do in 99.3 %); 6
+robots 88.9 / 136 ms, the most that are answered within the control period in every chunk; 7 robots 144 / 169 ms,
+97 % within the period. Their observations, action turns and tails share their passes as the quantized pairs' do.
+The server holds 22.0 GiB with one robot and 60.0 GiB with room for twenty-four.
 
 ### Jetson AGX Thor
 

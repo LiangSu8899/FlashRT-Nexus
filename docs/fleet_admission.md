@@ -109,7 +109,11 @@ time (up to four robots none; with eight 29 % in pairs; with ten two thirds in p
 to 67 requests a second with the `real` cameras and 74 with the `abc-sim` ones, whatever the number of robots (16
 and 24 on the station's clock, their reasoning turns included; the published SGLang figure is 50 with 16). The FP8
 pair's request is 34 ms: eight robots are inside the period in every chunk (88.9 / 135 ms) and six inside 100 ms
-(48.8 / 77.6 ms), nine in 87 %; 50 requests a second past that.
+(48.8 / 77.6 ms), nine in 87 %; 50 requests a second past that. The unquantized release (`Ora-BF16` with
+`Ora-DFlash2-BF16`) takes 40 ms a request, 34 ms with the server's host options (SGLang publishes 43.3 / 47.9 ms
+for one robot with this pair): six robots are inside the period in every chunk (88.9 / 136 ms) and four inside
+100 ms (46.3 / 67.4 ms; five in 99.3 %), seven in 97 % with a median of 144 ms; 39 to 40 requests a second past
+that.
 
 With admission in front (`cards.py`): nine robots on the station's clock ask, four are admitted and run 99.5 % on
 time (28 to 55 ms), five are refused at the door with the reason (a fifth would be 0.90 of the period against the
@@ -127,7 +131,7 @@ What is different, side by side:
 | Several cards | robots dealt to the processes | robots dealt to the engines | placed on the card where they fit (`spread` / `pack`) |
 | A100 / A800 | not supported | not supported | supported (FlashRT's SM 8.0 path) |
 | H100 / H200 | supported (FP8 checkpoints) | supported (FP8 checkpoints) | supported (FlashRT's SM 9.0 path; FP8 or mixed checkpoints) |
-| B200 | supported | supported | supported (FlashRT's SM 10.0 path; mixed or FP8 checkpoints) |
+| B200 | supported | supported | supported (FlashRT's SM 10.0 path; mixed, FP8 or unquantized BF16 checkpoints) |
 
 **Eight A800s** (Ora on FlashRT's SM 8.0 path, 97 ms per request; drawn-frame robots, 40 - 60 chunks each). The
 official stack does not run on these cards (it lists Hopper and Blackwell), so the comparison is the same serving
