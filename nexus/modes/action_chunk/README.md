@@ -4,7 +4,9 @@ The generic VLA action-chunk mode: a robot control loop that never
 blocks on inference. `request()` fires the action stage asynchronously;
 the loop keeps consuming `next_action()` from the active chunk ring
 while the next chunk is in flight; a missed deadline is a state
-(`kFallback`), not an exception.
+(`kFallback`), not an exception. If polling the next chunk fails,
+`next_action()` returns `kError` even under `hold_last`. That call emits
+no action and does not advance the controller step.
 
 The mode is model-agnostic: chunk geometry is derived from any ACTION
 output port shape (`(10, 7)` and `(50, 7)` are just two declarations of
